@@ -1,20 +1,14 @@
-# 完成记录 · v1.0.0 / v1.0.1（2026-12-27）
+# 完成记录 · v1.0.0 正式版（2026-12-27）
 
-## v1.0.1（补丁）
-
-- **UI 失败文案识别补齐「登陆」写法**：`isAuthExpiredMessage()` 早已兼容服务端 `ErrorCode=-1「账号未登陆，功能禁止调用」`（v1.0.0 前提交 `6428abd`）；本次排查发现 `doSignin` 点击领取后的弹窗失败判断仍是内联 `/失败|错误|异常|请登录|未登录/`，只认「登录」不认「登陆」。已抽取为 `isSigninFailureText()`：`失败|错误|异常|请(?:重新)?登[录陆]|未登[录陆]`，并导出供测试。
-- **测试**：`tests/unit.test.js` 新增 9 条 UI 失败文案用例（共 38 条；含 CLI 17 共 **55 条全过**）。
-- 其余功能与 v1.0.0 完全一致。
-
-## 版本信息（v1.0.0 基线）
+## 版本信息
 
 | 项 | 值 |
 |---|---|
-| 版本 | **v1.0.0** |
+| 版本 | **v1.0.0 正式版** |
 | 仓库 | https://github.com/ssirgeek/tdx-agent-daily-checkin |
 | 主程序 | `scripts/signin.js`（Node.js + Playwright 1.63.0，锁定依赖） |
 | 运行方式 | Windows 批处理入口 / 命令行 / 计划任务 |
-| 测试 | `npm test` = `tests/cli.test.js`（17）+ `tests/unit.test.js`（29）= **46 条全过** |
+| 测试 | `npm test` = `tests/cli.test.js`（17）+ `tests/unit.test.js`（38）= **55 条全过** |
 
 ## 目标与结论
 
@@ -28,7 +22,7 @@
 scripts/signin.js       主程序：setup / login / check / signin / doctor
 scripts/*.bat           7 个入口：install、login/login2、check/check2、signin-now/signin-now2（GBK+CRLF）
 tests/cli.test.js       CLI 参数回归测试（17 条）
-tests/unit.test.js      纯函数测试：过期文案识别、代理、浏览器偏好（29 条）
+tests/unit.test.js      纯函数测试：过期/失败文案识别、代理、浏览器偏好（38 条）
 docs/api-notes.md       接口、DOM 选择器、直连原理、实现约定
 CHANGELOG.md            本完成记录
 package.json / lock     依赖仅 playwright 1.63.0（npm ci 精确安装）
@@ -67,6 +61,7 @@ LICENSE                 MIT
 - 登录验证状态机：降频探测、过期清缓存可重复清、非鉴权失败回退轻量 UI 探测、约 40s 宽限、验证失败不假成功
 - 真实站点文案 `ErrorCode=-1 账号未登陆`（“登陆”）纳入识别；环境变量代理支持
 - 系统 Chrome 复用免下载内核；`tests/unit.test.js` 与纯函数导出
+- UI 失败文案判断抽取为 `isSigninFailureText()`，与 `isAuthExpiredMessage()` 一致兼容「登录 / 登陆」两种写法（含「请重新登陆」「账号未登陆」）；unit 测试增至 38 条
 
 ## 已知限制与运维
 

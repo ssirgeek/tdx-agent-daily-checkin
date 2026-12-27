@@ -1,6 +1,6 @@
 {
   "name": "tdx-signin",
-  "version": "1.0.1",
+  "version": "1.0.0",
   "private": true,
   "description": "通达信智能体广场每日签到（AI 积分）自动化",
   "main": "scripts/signin.js",

@@ -1,6 +1,6 @@
 # 通达信智能体广场 · 每日签到自动化
 
-自动领取通达信智能体广场的每日签到 AI 积分，支持多账户与定时运行。当前版本 **v1.0.1**（完成记录见 [CHANGELOG.md](CHANGELOG.md)，接口笔记见 [docs/api-notes.md](docs/api-notes.md)）。
+自动领取通达信智能体广场的每日签到 AI 积分，支持多账户与定时运行。当前版本 **v1.0.0 正式版**（完成记录见 [CHANGELOG.md](CHANGELOG.md)，接口笔记见 [docs/api-notes.md](docs/api-notes.md)）。
 
 ## 背景与解决思路
 
