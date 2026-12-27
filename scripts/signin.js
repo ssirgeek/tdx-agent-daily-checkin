@@ -42,49 +42,62 @@ const { appendFileSync, mkdirSync, existsSync } = require('fs');
 
 const ROOT = path.resolve(__dirname, '..');
 
-// ---------- 多账户支持 ----------
-// 账户 1（默认）沿用历史 profile 与日志，保证向后兼容；
-// 账户 N 使用 .browser-profile-<id> 与 logs/signin-<id>.log，两个账户的登录态物理隔离。
-// 非法的 --account 值不再静默回退，由 main() 报错退出，避免签错账户。
-function parseAccountArg(argv) {
-  let raw;
-  let provided = false;
+// ---------- 参数解析（严格模式） ----------
+// 账户 1（默认）沿用历史 profile 与日志；账户 N 使用 .browser-profile-<id> 与 logs/signin-<id>.log。
+// 任何未知选项、多余位置参数、非法 --account 一律报错退出（退出码 2），
+// 绝不默认去签到，也不静默回退到账户 1。--help 打印用法后退出 0。
+function parseCli(argv) {
+  const res = { mode: null, account: '1', help: false, error: null };
+  let rawAccount;
+  let accountProvided = false;
+  const positionals = [];
   for (let i = 2; i < argv.length; i++) {
     const a = String(argv[i]);
+    if (a === '-h' || a === '--help') { res.help = true; continue; }
     if (a === '--account' || a === '-a') {
-      raw = argv[i + 1];
-      provided = true;
-      i++;
+      if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('-')) {
+        res.error = '选项 --account 缺少值';
+        return res;
+      }
+      rawAccount = argv[++i];
+      accountProvided = true;
       continue;
     }
     if (a.startsWith('--account=')) {
-      raw = a.slice('--account='.length);
-      provided = true;
+      rawAccount = a.slice('--account='.length);
+      accountProvided = true;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      res.error = `未知选项：${a}`;
+      return res;
+    }
+    positionals.push(a);
+  }
+  if (positionals.length > 1) {
+    res.error = `多余的位置参数：${positionals.slice(1).join(' ')}（一次只能指定一个命令）`;
+    return res;
+  }
+  if (positionals.length === 1) res.mode = positionals[0].toLowerCase();
+
+  if (!accountProvided && process.env.TDX_ACCOUNT !== undefined && String(process.env.TDX_ACCOUNT).trim() !== '') {
+    rawAccount = process.env.TDX_ACCOUNT;
+    accountProvided = true;
+  }
+  if (accountProvided) {
+    const s = String(rawAccount == null ? '' : rawAccount).trim();
+    if (/^[A-Za-z0-9_-]{1,16}$/.test(s)) {
+      res.account = s;
+    } else {
+      const shown = rawAccount == null || String(rawAccount) === '' ? '(empty)' : String(rawAccount);
+      res.error = `无效的 --account 值：${shown}（只允许 1-16 位字母、数字、下划线、短横线）`;
     }
   }
-  if (!provided && process.env.TDX_ACCOUNT !== undefined && String(process.env.TDX_ACCOUNT).trim() !== '') {
-    raw = process.env.TDX_ACCOUNT;
-    provided = true;
-  }
-  if (!provided) return { account: '1', error: null };
-  const s = String(raw == null ? '' : raw).trim();
-  if (/^[A-Za-z0-9_-]{1,16}$/.test(s)) return { account: s, error: null };
-  return { account: null, error: raw == null ? '(missing value)' : String(raw) };
-}
-/** 取第一个非选项参数作为 mode；--account 的值需跳过；未提供时返回 null（默认 signin） */
-function parseModeArg(argv) {
-  for (let i = 2; i < argv.length; i++) {
-    const a = String(argv[i]);
-    if (a === '--account' || a === '-a') { i++; continue; }
-    if (a.startsWith('-')) { continue; }
-    return a.toLowerCase();
-  }
-  return null;
+  return res;
 }
 
-const ACCOUNT_PARSED = parseAccountArg(process.argv);
-const ACCOUNT_ERROR = ACCOUNT_PARSED.error;
-const ACCOUNT = ACCOUNT_PARSED.account || '1';
+const CLI = parseCli(process.argv);
+const ACCOUNT = CLI.account;
 const IS_ACCOUNT_1 = ACCOUNT === '1';
 const ACCOUNT_TAG = IS_ACCOUNT_1 ? '' : `[账户${ACCOUNT}] `;
 const PROFILE_DIR = path.join(ROOT, IS_ACCOUNT_1 ? '.browser-profile' : `.browser-profile-${ACCOUNT}`);
@@ -106,23 +119,24 @@ function ensureDirs() {
 const SHOT_RETENTION_DAYS = 14;
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 
-/** 日志轮转（>5MB 改名为 .old）+ 失败截图过期清理（保留 14 天）：避免无限增长，也限制可能含账号信息的截图留存 */
+const SHOT_NAME_RE = /^(?:acct[A-Za-z0-9_-]+-)?(?:modal-not-found|modal-error|claim-failed|claim-unconfirmed|login-timeout|doctor-failed|doctor|doctor-no-modal|after-claim)-\d+\.png$/;
+
+/** 日志轮转（仅当前账户的日志文件，>5MB 改名为 .old）+ 本脚本失败截图过期清理（保留 14 天） */
 function maintainArtifacts() {
   try {
-    for (const f of fs.readdirSync(LOG_DIR)) {
-      if (!/^signin(-[A-Za-z0-9_-]+)?\.log$/.test(f)) continue;
-      const p = path.join(LOG_DIR, f);
-      const st = fs.statSync(p);
+    if (fs.existsSync(LOG_FILE)) {
+      const st = fs.statSync(LOG_FILE);
       if (st.isFile() && st.size > LOG_MAX_BYTES) {
-        const old = p + '.old';
+        const old = LOG_FILE + '.old';
         if (fs.existsSync(old)) fs.unlinkSync(old);
-        fs.renameSync(p, old);
+        fs.renameSync(LOG_FILE, old);
       }
     }
   } catch (e) {}
   try {
     const cutoff = Date.now() - SHOT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
     for (const f of fs.readdirSync(SHOT_DIR)) {
+      if (!SHOT_NAME_RE.test(f)) continue;
       const p = path.join(SHOT_DIR, f);
       try {
         if (fs.statSync(p).isFile() && fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
@@ -224,10 +238,13 @@ async function readAuthState(page) {
       const st = parsed && parsed.state ? parsed.state : parsed;
       const tdxid = st.userId || st.tdxid || null;
       const token = st.token || null;
+      // tokenTag 仅用于内部判断登录凭据是否变化，publicAuth() 不会输出
+      const tokenTag = token ? `${String(token).length}:${String(token).slice(0, 3)}…${String(token).slice(-3)}` : null;
       return {
         loggedIn: !!(tdxid && token),
         tdxid,
         hasToken: !!token,
+        tokenTag,
         reason: tdxid && token ? 'OK' : 'INCOMPLETE_AUTH',
       };
     } catch (e) {
@@ -247,6 +264,23 @@ function isAuthExpiredMessage(msg) {
   return /-5162|登录过期|登录失效|请重新登录|未登录|not\s*log(?:ged)?\s*in|unauthor|token.{0,16}(expired|invalid)/i.test(
     String(msg || '')
   );
+}
+
+// 直连/UI 返回给日志的数据只保留白名单字段（即使服务端将来多返回账号字段也不会进日志）
+const STATUS_FIELDS = ['isSent', 'points', 'rewardDate', 'sentTime', 'balanceType'];
+function pickStatusFields(row) {
+  if (!row || typeof row !== 'object') return row == null ? null : row;
+  const out = {};
+  for (const k of STATUS_FIELDS) if (k in row) out[k] = row[k];
+  return out;
+}
+function sanitizeDirectResult(res) {
+  if (!res || typeof res !== 'object') return res;
+  const out = { ...res };
+  for (const k of ['before', 'after', 'claim', 'data']) {
+    if (k in out) out[k] = pickStatusFields(out[k]);
+  }
+  return out;
 }
 
 async function openApp(page) {
@@ -324,7 +358,8 @@ async function doDirectApiSignin(page) {
     const pickRow = (res) => {
       if (!res) return null;
       if (res.ErrorCode !== undefined && Number(res.ErrorCode) !== 0) {
-        const err = new Error(res.ErrorInfo || ('ErrorCode=' + res.ErrorCode));
+        // 把数字 ErrorCode 拼进异常信息，便于上层识别 -5162 等登录过期码
+        const err = new Error((res.ErrorInfo || 'TQL_ERROR') + ' (ErrorCode=' + res.ErrorCode + ')');
         err.tqlError = true;
         throw err;
       }
@@ -352,20 +387,24 @@ async function doDirectApiSignin(page) {
     }
 
     let after = null;
-    try { after = pickRow(await callWithTimeout(() => callTql(TQL_STATUS, [{}]))); } catch (e) {}
+    let afterErr = null;
+    try { after = pickRow(await callWithTimeout(() => callTql(TQL_STATUS, [{}]))); } catch (e) { afterErr = e.message; }
 
+    // 先看最终状态：即使领取调用报错（含超时），只要服务端已记录今日签到就按成功处理
+    if (after && String(after.isSent) === '1') {
+      return { ok: true, code: 'SIGNED_API', claim: claimRow, before, after, claimErr: claimErr || null };
+    }
     if (claimErr && /已领取|已签到/.test(claimErr)) {
       return { ok: true, code: 'ALREADY_SIGNED_API', before, after, claimErr };
     }
-    if (claimErr) return { ok: false, code: 'DIRECT_API_CLAIM_FAILED', error: claimErr, before, after };
-    if (after && String(after.isSent) === '1') return { ok: true, code: 'SIGNED_API', claim: claimRow, before, after };
+    if (claimErr) return { ok: false, code: 'DIRECT_API_CLAIM_FAILED', error: claimErr, before, after, afterErr };
     return { ok: false, code: 'DIRECT_API_UNCONFIRMED', claim: claimRow, before, after };
   }).catch((e) => ({ ok: false, code: 'DIRECT_API_EVAL_ERROR', error: e.message }));
 
   if (r && !r.ok && (r.code === 'DIRECT_API_STATUS_FAILED' || r.code === 'DIRECT_API_CLAIM_FAILED') && isAuthExpiredMessage(r.error || '')) {
-    return { ...r, authExpired: true, code: 'NOT_LOGGED_IN' };
+    return sanitizeDirectResult({ ...r, authExpired: true, code: 'NOT_LOGGED_IN' });
   }
-  return r;
+  return sanitizeDirectResult(r);
 }
 
 /** 只读：走页面内直连接口查询今日签到状态（不领取），供 check / doctor 在 UI 入口不可用时使用 */
@@ -416,20 +455,31 @@ async function readDirectStatus(page) {
   }).catch((e) => ({ ok: false, code: 'DIRECT_API_EVAL_ERROR', error: e.message }));
 
   if (r && !r.ok && (r.code === 'DIRECT_API_STATUS_FAILED' || r.code === 'DIRECT_API_EVAL_ERROR') && isAuthExpiredMessage(r.error || '')) {
-    return { ...r, authExpired: true, code: 'NOT_LOGGED_IN' };
+    return sanitizeDirectResult({ ...r, authExpired: true, code: 'NOT_LOGGED_IN' });
   }
-  return r;
+  return sanitizeDirectResult(r);
 }
 
 /**
  * 打开签到弹窗。
  * 入口在不同页面版本中位置不同（侧边栏 / 设置面板），故按多策略依次尝试。
  */
+/** 安全点击：元素被遮挡 / 不可点 / 超时都不抛异常，返回错误信息字符串（成功返回 null） */
+async function safeClick(locator, timeout = 10000) {
+  try {
+    await locator.click({ timeout });
+    return null;
+  } catch (e) {
+    return e && e.message ? e.message : String(e);
+  }
+}
+
 async function openSigninModal(page) {
   // 策略 1（实测主路径）：点开左下角用户菜单 .user-details，再点「每日签到」菜单项
   const userEntry = page.locator('.user-details').first();
   if ((await userEntry.count().catch(() => 0)) > 0) {
-    await userEntry.click();
+    const e1 = await safeClick(userEntry);
+    if (e1) return { ok: false, via: 'user-menu', error: e1 };
     await page.waitForTimeout(2000);
 
     // 菜单里的每日签到项：文案「每日签到」+ 右侧状态（已签到 / 未签到）
@@ -439,7 +489,8 @@ async function openSigninModal(page) {
     const hasMenuItem = (await menuItem.count().catch(() => 0)) > 0;
 
     if (hasMenuItem) {
-      await menuItem.click();
+      const e2 = await safeClick(menuItem);
+      if (e2) return { ok: false, via: 'user-menu', error: e2 };
       await page.waitForSelector('.sign-modal', { timeout: 15000 }).catch(() => {});
       return { ok: (await page.locator('.sign-modal').count()) > 0, via: 'user-menu' };
     }
@@ -449,7 +500,8 @@ async function openSigninModal(page) {
   // 策略 2：直接找可见的「每日签到」按钮（其他页面版本）
   const direct = page.locator('button:has-text("每日签到")').first();
   if ((await direct.count().catch(() => 0)) > 0 && (await direct.isVisible().catch(() => false))) {
-    await direct.click();
+    const e3 = await safeClick(direct);
+    if (e3) return { ok: false, via: 'direct-button', error: e3 };
     await page.waitForSelector('.sign-modal', { timeout: 15000 }).catch(() => {});
     return { ok: (await page.locator('.sign-modal').count()) > 0, via: 'direct-button' };
   }
@@ -539,15 +591,17 @@ async function doSignin(page) {
   const before = await readModalState(page);
   log('INFO', '签到前弹窗状态', before);
 
+  // 弹窗报错（登录态失效 / 网络异常）：优先按错误处理，不能因为按钮状态误判为成功
+  if (before.errorTitle) {
+    const shot = await shoot(page, 'modal-error');
+    const errText = [before.errorTitle, before.errorDesc].filter(Boolean).join(' ');
+    const code = isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE';
+    return { ok: false, code, state: before, shot };
+  }
+
   // 已签到：按钮 disabled 或带 done 类
   if (before.buttonDisabled || before.buttonDoneClass) {
     return { ok: true, code: 'ALREADY_SIGNED', state: before };
-  }
-
-  // 弹窗报错（登录态失效 / 网络异常）
-  if (before.errorTitle) {
-    const shot = await shoot(page, 'modal-error');
-    return { ok: false, code: 'MODAL_ERROR_STATE', state: before, shot };
   }
 
   const btn = page.locator('button.sign-btn--large').first();
@@ -603,6 +657,12 @@ async function doCheck(page) {
   const opened = await openSigninModal(page);
   if (opened.ok) {
     const state = await readModalState(page);
+    const errText = [state.errorTitle, state.errorDesc].filter(Boolean).join(' ');
+    if (state.errorTitle) {
+      const shot = await shoot(page, 'modal-error');
+      const code = isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE';
+      return { ok: false, code, source: 'ui', auth: safeAuth, errorTitle: state.errorTitle, errorDesc: state.errorDesc, shot };
+    }
     const menu = await readMenuSignState(page).catch(() => null);
     const signed = state.buttonDoneClass || state.buttonDisabled;
     return {
@@ -642,10 +702,26 @@ async function doCheck(page) {
   return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND', opened, direct };
 }
 
-/** 首次人工登录 */
+/** 探测当前登录态是否真正有效：localStorage 有 token 只是前提，还要直连查询成功 */
+async function probeLoginState(page) {
+  const state = await readAuthState(page);
+  if (!state.loggedIn) return { state, valid: false, reason: state.reason || 'NOT_LOGGED_IN' };
+  const probe = await readDirectStatus(page);
+  if (probe.ok) return { state, valid: true, probe };
+  return { state, valid: false, reason: probe.code || 'PROBE_FAILED', probe };
+}
+
+/** 清除已判定无效的本地登录缓存并刷新页面，让站点重新展示登录入口 */
+async function clearStaleLogin(page) {
+  await page.evaluate((key) => { try { window.localStorage.removeItem(key); } catch (e) {} }, AUTH_KEY).catch(() => {});
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT }).catch(() => {});
+  await page.waitForTimeout(SETTLE_MS);
+}
+
+/** 首次人工登录 / 过期后重新登录 */
 async function interactiveLogin() {
   ensureDirs();
-  log('INFO', '=== 首次登录流程启动（浏览器窗口将保持打开）===');
+  log('INFO', '=== 登录流程启动（浏览器窗口将保持打开）===');
   log('INFO', '请在弹出的浏览器中完成通达信账号登录（手机号 + 短信验证码）');
   log('INFO', '登录成功后本窗口会自动检测并保存登录态，无需手动确认');
 
@@ -655,33 +731,56 @@ async function interactiveLogin() {
   try {
     await openApp(page);
 
-    log('INFO', '等待登录完成（最长 10 分钟）...');
-    const deadline = Date.now() + 10 * 60 * 1000;
-    let last = null;
-    let done = false;
+    log('INFO', '检查现有登录态是否真正有效（localStorage 缓存 + 直连查询验证）...');
+    let pv = await probeLoginState(page);
+    let last = publicAuth(pv.state);
+    let lastTag = pv.state.tokenTag || null;
+    let clearedStale = false;
+    let done = pv.valid;
 
-    while (Date.now() < deadline) {
-      await page.waitForTimeout(5000);
-      const state = await readAuthState(page);
-      const safeState = publicAuth(state);
-      if (JSON.stringify(safeState) !== JSON.stringify(last)) {
-        log('INFO', '登录态变化', safeState);
-        last = safeState;
-      }
-      if (state.loggedIn) {
-        done = true;
-        break;
+    if (done) {
+      log('INFO', '检测到有效登录态，无需重新登录');
+    } else if (pv.state.loggedIn && pv.reason === 'NOT_LOGGED_IN') {
+      // 缓存还在但服务端已判定过期：清掉旧缓存，让页面回到未登录态，用户才有机会输入验证码重登
+      clearedStale = true;
+      log('WARN', '检测到已过期的登录缓存（服务端判定未登录），已清除过期缓存，请在浏览器中重新登录');
+      await clearStaleLogin(page);
+    }
+
+    if (!done) {
+      log('INFO', '等待登录完成（最长 10 分钟）...');
+      const deadline = Date.now() + 10 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(5000);
+        pv = await probeLoginState(page);
+        const safeState = publicAuth(pv.state);
+        const tag = pv.state.tokenTag || null;
+        if (tag && tag !== lastTag) {
+          lastTag = tag;
+          log('INFO', '检测到新的登录凭据，正在验证有效性...');
+        }
+        if (JSON.stringify(safeState) !== JSON.stringify(last)) {
+          log('INFO', '登录态变化', safeState);
+          last = safeState;
+        }
+        if (pv.valid) { done = true; break; }
+        if (pv.state.loggedIn && pv.reason === 'NOT_LOGGED_IN' && !clearedStale) {
+          clearedStale = true;
+          log('WARN', '缓存的登录态已过期，已清除过期缓存，请重新登录');
+          await clearStaleLogin(page);
+          last = publicAuth(await readAuthState(page));
+        }
       }
     }
 
     if (!done) {
       await shoot(page, 'login-timeout');
-      log('ERROR', '登录超时或未检测到登录态');
+      log('ERROR', '登录超时或未检测到有效登录态');
       return { ok: false, code: 'LOGIN_TIMEOUT', last };
     }
 
-    // 登录后立即验证签到链路可用（check 支持 UI 与直连接口两种状态查询）
-    log('INFO', '登录成功，开始验证签到链路...');
+    // 登录有效后校验签到链路（check 支持 UI 与直连接口两种状态查询）
+    log('INFO', '登录有效，验证签到链路...');
     const check = await doCheck(page);
     log('INFO', '签到链路验证', check);
 
@@ -714,17 +813,23 @@ async function setup() {
   }
 
   let installedVer = null;
+  let pwUsable = false;
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'node_modules', 'playwright', 'package.json'), 'utf8'));
     installedVer = pkg.version || null;
-  } catch (e) {}
+    // 版本号正确不代表文件完好：实际加载一次并检查 chromium 启动入口
+    const pw = require(path.join(ROOT, 'node_modules', 'playwright'));
+    pwUsable = !!(pw && pw.chromium && typeof pw.chromium.launchPersistentContext === 'function');
+  } catch (e) {
+    pwUsable = false;
+  }
   let pinnedVer = null;
   try {
     pinnedVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).dependencies.playwright || null;
   } catch (e) {}
 
-  if (!installedVer || (pinnedVer && installedVer !== pinnedVer)) {
-    log('INFO', `未安装 playwright 或版本与 package.json 不一致（当前 ${installedVer || '无'}，锁定 ${pinnedVer || '未知'}），按 package-lock.json 执行 npm ci（可能需要几分钟）...`);
+  if (!pwUsable || (pinnedVer && installedVer !== pinnedVer)) {
+    log('INFO', `playwright 未安装、文件损坏或版本与 package.json 不一致（当前 ${installedVer || '无'}，锁定 ${pinnedVer || '未知'}），按 package-lock.json 执行 npm ci（可能需要几分钟）...`);
     try {
       // 用 npm ci 严格按 package-lock.json 安装，禁止改写 package.json / lock（避免依赖漂移导致浏览器内核 revision 不匹配）
       execSync('npm ci', { cwd: ROOT, stdio: 'inherit' });
@@ -806,9 +911,19 @@ async function doctor() {
     if (opened.ok) {
       report.statusSource = 'ui';
       const st = await readModalState(page);
-      report.signedToday = !!(st.buttonDoneClass || st.buttonDisabled);
-      report.buttonText = st.buttonText;
-      statusOk = true;
+      const errText = [st.errorTitle, st.errorDesc].filter(Boolean).join(' ');
+      if (st.errorTitle) {
+        report.modalError = errText;
+        if (isAuthExpiredMessage(errText)) {
+          report.auth = { ...report.auth, loggedIn: false, reason: 'AUTH_EXPIRED' };
+        }
+        await shoot(page, 'doctor-failed');
+      } else {
+        report.signedToday = !!(st.buttonDoneClass || st.buttonDisabled);
+        report.buttonText = st.buttonText;
+        // 必须有可识别的按钮/已签标记才算状态有效
+        statusOk = !!(st.buttonText || st.buttonDoneClass || st.buttonDisabled);
+      }
     } else if (auth.loggedIn) {
       // 弹窗不可用（入口隐藏）时走直连接口只读查询
       const direct = await readDirectStatus(page);
@@ -839,16 +954,34 @@ async function doctor() {
 
 const VALID_MODES = ['setup', 'login', 'check', 'signin', 'doctor', 'selftest'];
 
-async function main() {
-  const rawMode = parseModeArg(process.argv);
-  const mode = rawMode === null ? 'signin' : rawMode;
+const HELP_TEXT = [
+  '用法：node scripts/signin.js [setup|login|check|signin|doctor] [--account <id>]',
+  '  setup   初始化：npm ci 安装锁定依赖 + 下载 Chromium + 自检',
+  '  login   人工登录并校验签到链路（过期缓存会先清理以便重新登录）',
+  '  check   只读查询今日签到状态（UI 弹窗不可用时走直连查询）',
+  '  signin  执行签到（未指定命令时的默认行为）',
+  '  doctor  环境自检：依赖 / 浏览器 / 登录态 / 今日签到状态',
+  '选项：',
+  '  -a, --account <id>   账户编号（默认 1；也可用环境变量 TDX_ACCOUNT；1-16 位字母/数字/下划线/短横线）',
+  '  -h, --help           显示本帮助并退出',
+  '退出码：0 成功/已签；1 失败；2 用法错误；3 跳过',
+].join('\n');
 
-  if (!VALID_MODES.includes(mode)) {
-    log('ERROR', `未知命令：${rawMode}；可用命令：setup | login | check | signin | doctor`);
+async function main() {
+  // 用法错误必须在任何副作用（建目录、启动浏览器、签到）之前拦截
+  if (CLI.help) {
+    console.log(HELP_TEXT);
+    process.exit(0);
+  }
+  if (CLI.error) {
+    // 用法错误直接写 stderr，不落日志、不创建目录、不启动浏览器
+    console.error(`[ERROR] ${CLI.error}；使用 --help 查看用法`);
     process.exit(2);
   }
-  if (ACCOUNT_ERROR !== null) {
-    log('ERROR', `无效的 --account 值：${ACCOUNT_ERROR}（只允许 1-16 位字母、数字、下划线、短横线）`);
+  const mode = CLI.mode === null ? 'signin' : CLI.mode;
+
+  if (!VALID_MODES.includes(mode)) {
+    console.error(`[ERROR] 未知命令：${CLI.mode}；可用命令：setup | login | check | signin | doctor`);
     process.exit(2);
   }
 

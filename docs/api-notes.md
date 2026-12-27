@@ -61,3 +61,15 @@ TQL 响应外层：`ErrorCode`（0 为成功，其余为错误码与 `ErrorInfo`
 - **严格退出码**：`0` 成功/已签；`1` 失败（含 `CLAIM_UNCONFIRMED`）；`2` 用法错误（未知命令/非法 `--account`）；`3` 跳过。
 - **日志不含账号标识**：`readAuthState` 的 `tdxid` 不进入日志与返回值（统一经 `publicAuth()` 脱敏）；token 本就不打印。
 - **留存策略**：仅失败现场截图；截图保留 14 天后自动清理；日志单文件超过 5MB 轮转为 `.old`。
+
+## 2026-12-27 第二轮加固
+
+- **严格 CLI**：`--help/-h` 打印用法退出 0；未知命令/未知选项/多余位置参数/非法或缺失 `--account`（含 `TDX_ACCOUNT`）一律退出 2，在创建目录、启动浏览器之前拦截。
+- **登录缓存校验**：`login` 不再只看 localStorage 是否有 token；先用 `readDirectStatus()` 直连验证，若服务端判定过期（`NOT_LOGGED_IN`）则清除 `MCP_AUTH_STATE_CACHE` 并刷新页面以便重新输入验证码；仅当直连验证通过才视为已登录。
+- **UI 异常回退**：`openSigninModal` 内部三处点击都经 `safeClick()` 包裹，失败返回 `{ok:false,error}`，不会抛异常绕过直连兜底。
+- **UI 错误态**：弹窗存在 `errorTitle` 时 `signin`/`check`/`doctor` 均按失败处理（含登录过期文本映射 `NOT_LOGGED_IN`），不再因“弹窗能打开”就报成功。
+- **领取后置判定**：`doDirectApiSignin` 在领取调用报错（含超时）后先看复查状态 `isSent === "1"`，已签即返回 `SIGNED_API`；`pickRow` 把数字 `ErrorCode` 拼进异常信息，使 `-5162` 等可被识别。
+- **日志白名单**：直连结果（`before/after/claim/data`）只保留 `isSent/points/rewardDate/sentTime/balanceType` 五个字段再进日志。
+- **清理范围**：日志轮转只轮转当前账户的日志文件；截图清理只删本脚本命名规则（`*-<timestamp>.png`）且超过 14 天的文件。
+- **setup 可用性检查**：除版本号一致外还会实际 `require('playwright')` 验证 `chromium.launchPersistentContext` 存在，文件损坏会触发 `npm ci`。
+- **测试**：`tests/cli.test.js`（`npm test`）覆盖 11 条 CLI 参数用例。

@@ -19,8 +19,10 @@
 - **自愈**：Playwright 浏览器内核缺失时（依赖升级导致 revision 漂移）自动补装并重试一次。
 - **可观测**：每个模式输出 `{ok, code, ...}`；日志按账户分文件（超过 5MB 自动轮转），失败现场自动截图（保留 14 天后清理）。
 - **状态查询与自检同样走直连兜底**：`check` / `doctor` 在 UI 弹窗不可用时改调 `Points.getAiDailyRewardStatus` 只读查询，不再必然失败；`doctor` 未登录或查询失败会返回非 0 退出码。
-- **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”。
-- **参数校验**：未知命令、非法 `--account` 值直接报错退出（退出码 2），绝不会默认去签到或静默切到账户 1。
+- **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”；直连领取报错（含 25s 超时）会先复查最终 `isSent`，已领则算成功；UI 弹窗错误态（含登录过期）按失败处理，不再误报 `ok: true`。
+- **严格参数校验**：未知命令、未知选项、多余位置参数、非法或缺失的 `--account`（含环境变量 `TDX_ACCOUNT`）全部退出码 2，绝不会默认去签到或静默切到账户 1；`--help` / `-h` 只打印用法并退出 0。
+- **过期登录缓存可重登**：`login` 先用直连查询验证 localStorage 缓存是否真正有效；若缓存过期会先清掉旧缓存并刷新页面，让浏览器回到登录界面，用户才能重新输入手机验证码。
+- **回归测试**：`npm test` 覆盖 CLI 参数校验（11 条用例，无需 Playwright/网络）。
 
 ## 工作原理
 
@@ -71,10 +73,12 @@
 
 ```bash
 node scripts/signin.js setup     # 初始化：npm ci + 浏览器内核 + 建目录
-node scripts/signin.js login     # 人工登录 + 校验签到链路（浏览器窗口最长保持 10 分钟）
+node scripts/signin.js login     # 人工登录 + 校验签到链路（过期缓存会先清理便于重登）
 node scripts/signin.js check     # 只读：查询今日签到状态（UI 弹窗不可用时自动直连查询）
 node scripts/signin.js signin    # 签到（定时任务调用这个）
 node scripts/signin.js doctor    # 自检：依赖/浏览器/登录态/今日签到状态；未登录或查询失败退出码非 0
+node scripts/signin.js --help    # 用法说明（退出码 0）
+node tests/cli.test.js           # CLI 参数校验回归测试（npm test）
 ```
 
 多账户加 `--account <id>`（或环境变量 `TDX_ACCOUNT`）：
