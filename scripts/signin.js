@@ -374,6 +374,11 @@ function isAuthExpiredMessage(msg) {
   );
 }
 
+// UI 点击后弹窗文本的失败判断：同样兼容「登录 / 登陆」（站点实测文案用「账号未登陆」）
+function isSigninFailureText(text) {
+  return /失败|错误|异常|请(?:重新)?登[录陆]|未登[录陆]/.test(String(text || ''));
+}
+
 // 直连/UI 返回给日志的数据只保留白名单字段（即使服务端将来多返回账号字段也不会进日志）
 const STATUS_FIELDS = ['isSent', 'points', 'rewardDate', 'sentTime', 'balanceType'];
 function pickStatusFields(row) {
@@ -785,7 +790,7 @@ async function doSignin(page) {
 
   // 判定结果（成功后不再截图，避免积累含账号信息的图片；仅失败现场留证）
   const failText = [after.errorTitle, after.errorDesc, after.buttonText].filter(Boolean).join(' ');
-  const failed = /失败|错误|异常|请登录|未登录/.test(failText);
+  const failed = isSigninFailureText(failText);
   if (failed) {
     const shot = await shoot(page, 'claim-failed');
     const code = isAuthExpiredMessage(failText) ? 'NOT_LOGGED_IN' : 'CLAIM_FAILED';
@@ -1323,4 +1328,4 @@ if (require.main === module) {
 }
 
 // 纯函数导出，供 tests/unit.test.js 做回归测试（require 本文件不会触发 main）
-module.exports = { parseCli, isAuthExpiredMessage, parseProxyString, resolveProxyConfig, browserPreference };
+module.exports = { parseCli, isAuthExpiredMessage, isSigninFailureText, parseProxyString, resolveProxyConfig, browserPreference };

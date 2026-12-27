@@ -3,7 +3,7 @@
 const assert = require('assert');
 const path = require('path');
 const mod = require(path.join(__dirname, '..', 'scripts', 'signin.js'));
-const { isAuthExpiredMessage, parseProxyString, resolveProxyConfig, browserPreference } = mod;
+const { isAuthExpiredMessage, isSigninFailureText, parseProxyString, resolveProxyConfig, browserPreference } = mod;
 
 let failed = 0;
 function check(name, fn) {
@@ -42,6 +42,14 @@ const shouldNotMatch = [
 ];
 for (const msg of shouldNotMatch) {
   check('不误判为登录过期: ' + (msg || '(empty)'), () => assert.strictEqual(isAuthExpiredMessage(msg), false));
+}
+
+// ---- isSigninFailureText（UI 点击后弹窗失败文案） ----
+for (const txt of ['账号未登陆，功能禁止调用', '登录失败', '请重新登陆', '领取异常', '网络错误']) {
+  check('UI 失败文案: ' + txt, () => assert.strictEqual(isSigninFailureText(txt), true));
+}
+for (const txt of ['今日已签到', '已签到', '立即签到领取积分', '']) {
+  check('UI 非失败文案: ' + (txt || '(empty)'), () => assert.strictEqual(isSigninFailureText(txt), false));
 }
 
 // ---- parseProxyString ----

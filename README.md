@@ -1,6 +1,6 @@
 # 通达信智能体广场 · 每日签到自动化
 
-自动领取通达信智能体广场的每日签到 AI 积分，支持多账户与定时运行。当前版本 **v1.0.0**（完成记录见 [CHANGELOG.md](CHANGELOG.md)，接口笔记见 [docs/api-notes.md](docs/api-notes.md)）。
+自动领取通达信智能体广场的每日签到 AI 积分，支持多账户与定时运行。当前版本 **v1.0.1**（完成记录见 [CHANGELOG.md](CHANGELOG.md)，接口笔记见 [docs/api-notes.md](docs/api-notes.md)）。
 
 ## 背景与解决思路
 
@@ -38,7 +38,7 @@ node scripts/signin.js check     # 只读查询今日状态（UI 弹窗不可用
 node scripts/signin.js signin    # 执行签到（未指定命令时的默认行为）
 node scripts/signin.js doctor    # 自检：依赖/浏览器/登录态/今日状态（失败退出码非 0）
 node scripts/signin.js --help    # 用法说明
-npm test                         # 46 条回归测试（CLI 17 + 纯函数 29）
+npm test                         # 55 条回归测试（CLI 17 + 纯函数 38）
 ```
 
 任意命令可加 `--account <id>`。**退出码**：`0` 成功/今日已签；`1` 失败（含未登录、未确认）；`2` 用法错误（不会执行签到）；`3` 跳过（入口隐藏且直连兜底也失败）。
@@ -93,7 +93,7 @@ Linux / macOS cron：
 scripts/signin.js       主程序：setup / login / check / signin / doctor
 scripts/*.bat           安装、登录、查询、立即签到入口（GBK+CRLF）
 tests/cli.test.js       CLI 参数回归测试（17）
-tests/unit.test.js      纯函数测试：过期文案 / 代理 / 浏览器偏好（29）
+tests/unit.test.js      纯函数测试：过期文案 / UI 失败文案 / 代理 / 浏览器偏好（38）
 docs/api-notes.md       TQL 接口、DOM 选择器与直连原理笔记
 CHANGELOG.md            v1.0.0 完成记录
 ```

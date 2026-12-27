@@ -23,7 +23,7 @@
 
 响应外层：`ErrorCode`（0 成功）、`ErrorInfo`、`tables`。传输层为 protobuf over WebSocket → `pul.tdx.com.cn`，无可直接 curl 的 HTTP 接口（匿名访问 `/api/auth/miniapp/tql` 返回 `MINIAPP_AUTH_DISABLED`）。
 
-**错误文案（实测）**：未登录 `ErrorCode=-1`「账号未登陆，功能禁止调用」（用「登陆」）；过期 `-5162`「登录过期,请重新登录」。脚本匹配 `登[录陆](?:已)?过期|失效`、`未登[录陆]`、`请重新登[录陆]` 等，统一映射 `NOT_LOGGED_IN`。
+**错误文案（实测）**：未登录 `ErrorCode=-1`「账号未登陆，功能禁止调用」（用「登陆」）；过期 `-5162`「登录过期,请重新登录」。脚本匹配 `登[录陆](?:已)?过期|失效`、`未登[录陆]`、`请重新登[录陆]` 等，统一映射 `NOT_LOGGED_IN`。UI 点击后的弹窗失败判断同样经 `isSigninFailureText()` 兼容「登陆 / 登录」两种写法。
 
 ## 页面 DOM（UI 路径选择器）
 
