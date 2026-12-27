@@ -51,34 +51,39 @@ function parseCli(argv) {
   let rawAccount;
   let accountProvided = false;
   const positionals = [];
+  const fail = (msg) => { if (!res.error) res.error = msg; };
+
   for (let i = 2; i < argv.length; i++) {
     const a = String(argv[i]);
     if (a === '-h' || a === '--help') { res.help = true; continue; }
     if (a === '--account' || a === '-a') {
+      if (accountProvided) fail('重复的 --account 参数');
       if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('-')) {
-        res.error = '选项 --account 缺少值';
-        return res;
+        fail('选项 --account 缺少值');
+        continue;
       }
       rawAccount = argv[++i];
       accountProvided = true;
       continue;
     }
     if (a.startsWith('--account=')) {
+      if (accountProvided) fail('重复的 --account 参数');
       rawAccount = a.slice('--account='.length);
       accountProvided = true;
       continue;
     }
     if (a.startsWith('-')) {
-      res.error = `未知选项：${a}`;
-      return res;
+      fail(`未知选项：${a}`);
+      continue;
     }
     positionals.push(a);
   }
+
   if (positionals.length > 1) {
-    res.error = `多余的位置参数：${positionals.slice(1).join(' ')}（一次只能指定一个命令）`;
-    return res;
+    fail(`多余的位置参数：${positionals.slice(1).join(' ')}（一次只能指定一个命令）`);
+  } else if (positionals.length === 1) {
+    res.mode = positionals[0].toLowerCase();
   }
-  if (positionals.length === 1) res.mode = positionals[0].toLowerCase();
 
   if (!accountProvided && process.env.TDX_ACCOUNT !== undefined && String(process.env.TDX_ACCOUNT).trim() !== '') {
     rawAccount = process.env.TDX_ACCOUNT;
@@ -90,7 +95,7 @@ function parseCli(argv) {
       res.account = s;
     } else {
       const shown = rawAccount == null || String(rawAccount) === '' ? '(empty)' : String(rawAccount);
-      res.error = `无效的 --account 值：${shown}（只允许 1-16 位字母、数字、下划线、短横线）`;
+      fail(`无效的 --account 值：${shown}（只允许 1-16 位字母、数字、下划线、短横线）`);
     }
   }
   return res;
@@ -611,7 +616,22 @@ async function doSignin(page) {
   }
 
   log('INFO', `点击领取（按钮文案：${before.buttonText}）`);
-  await btn.click();
+  const clickErr = await safeClick(btn, 15000);
+  if (clickErr) {
+    log('WARN', `点击领取按钮失败（${clickErr}），改走直连接口兜底`);
+    const direct = await doDirectApiSignin(page);
+    log(direct.ok ? 'INFO' : 'WARN', '点击失败后的直连兜底结果', direct);
+    if (direct.ok) return { ...direct, via: 'direct-api' };
+    const shot = await shoot(page, 'claim-failed');
+    return {
+      ok: false,
+      code: direct.code === 'NOT_LOGGED_IN' ? 'NOT_LOGGED_IN' : 'CLAIM_UNCONFIRMED',
+      clickError: clickErr,
+      direct,
+      state: before,
+      shot,
+    };
+  }
   await page.waitForTimeout(SETTLE_MS);
 
   const after = await readModalState(page);
@@ -628,13 +648,18 @@ async function doSignin(page) {
 
   const done = after.buttonDoneClass || after.buttonDisabled;
   if (!done) {
+    // UI 状态未确认：用直连接口复查/补领一次，仍失败才按 CLAIM_UNCONFIRMED 退出
+    const direct = await doDirectApiSignin(page);
+    log(direct.ok ? 'INFO' : 'WARN', 'UI 未确认后的直连复查结果', direct);
+    if (direct.ok) return { ...direct, via: 'direct-api' };
     const shot = await shoot(page, 'claim-unconfirmed');
     return {
       ok: false,
-      code: 'CLAIM_UNCONFIRMED',
+      code: direct.code === 'NOT_LOGGED_IN' ? 'NOT_LOGGED_IN' : 'CLAIM_UNCONFIRMED',
       rewardAmount: after.rewardAmount,
       buttonText: after.buttonText,
       state: after,
+      direct,
       shot,
     };
   }
@@ -662,6 +687,11 @@ async function doCheck(page) {
       const shot = await shoot(page, 'modal-error');
       const code = isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE';
       return { ok: false, code, source: 'ui', auth: safeAuth, errorTitle: state.errorTitle, errorDesc: state.errorDesc, shot };
+    }
+    if (!(state.buttonText || state.buttonDoneClass || state.buttonDisabled)) {
+      // 弹窗容器在但按钮/状态不可识别（未渲染完成或改版），不能当作查询成功
+      const shot = await shoot(page, 'modal-error');
+      return { ok: false, code: 'MODAL_ERROR_STATE', source: 'ui', auth: safeAuth, errorTitle: 'MODAL_INCOMPLETE', shot };
     }
     const menu = await readMenuSignState(page).catch(() => null);
     const signed = state.buttonDoneClass || state.buttonDisabled;
@@ -702,15 +732,6 @@ async function doCheck(page) {
   return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND', opened, direct };
 }
 
-/** 探测当前登录态是否真正有效：localStorage 有 token 只是前提，还要直连查询成功 */
-async function probeLoginState(page) {
-  const state = await readAuthState(page);
-  if (!state.loggedIn) return { state, valid: false, reason: state.reason || 'NOT_LOGGED_IN' };
-  const probe = await readDirectStatus(page);
-  if (probe.ok) return { state, valid: true, probe };
-  return { state, valid: false, reason: probe.code || 'PROBE_FAILED', probe };
-}
-
 /** 清除已判定无效的本地登录缓存并刷新页面，让站点重新展示登录入口 */
 async function clearStaleLogin(page) {
   await page.evaluate((key) => { try { window.localStorage.removeItem(key); } catch (e) {} }, AUTH_KEY).catch(() => {});
@@ -718,7 +739,17 @@ async function clearStaleLogin(page) {
   await page.waitForTimeout(SETTLE_MS);
 }
 
-/** 首次人工登录 / 过期后重新登录 */
+/**
+ * 首次人工登录 / 过期后重新登录。
+ * 验证策略（避免把直连只读探针变成唯一闸门）：
+ *   1) 只在“新凭据（tokenTag 变化）/ 首次进入 / 降频重试点”做完整验证；平时每 5s 只读一次 localStorage，不发 TQL；
+ *   2) 完整验证：先直连查状态——
+ *        ok              => 有效（via=direct）
+ *        NOT_LOGGED_IN   => 过期：清缓存并刷新页面等待重新登录（同一 token 只清一次；检测到新 token 后可再次清）
+ *        其它失败         => 回退 doCheck（UI 或直连）判定；ok 则有效（via=ui-check）
+ *   3) doCheck 也因非鉴权原因失败时不立刻判死：每 REPROBE_MS 重试一次、最多 MAX_UNVERIFIED_PROBES 次（约 40s 宽限）；
+ *      仍无法验证但本地凭据存在，按“已登录（未验证）”接受并明确告警，避免站点改版导致空等 10 分钟。
+ */
 async function interactiveLogin() {
   ensureDirs();
   log('INFO', '=== 登录流程启动（浏览器窗口将保持打开）===');
@@ -731,56 +762,129 @@ async function interactiveLogin() {
   try {
     await openApp(page);
 
-    log('INFO', '检查现有登录态是否真正有效（localStorage 缓存 + 直连查询验证）...');
-    let pv = await probeLoginState(page);
-    let last = publicAuth(pv.state);
-    let lastTag = pv.state.tokenTag || null;
-    let clearedStale = false;
-    let done = pv.valid;
+    const deadline = Date.now() + 10 * 60 * 1000;
+    const REPROBE_MS = 20000;
+    const MAX_UNVERIFIED_PROBES = 3;
 
-    if (done) {
-      log('INFO', '检测到有效登录态，无需重新登录');
-    } else if (pv.state.loggedIn && pv.reason === 'NOT_LOGGED_IN') {
-      // 缓存还在但服务端已判定过期：清掉旧缓存，让页面回到未登录态，用户才有机会输入验证码重登
-      clearedStale = true;
-      log('WARN', '检测到已过期的登录缓存（服务端判定未登录），已清除过期缓存，请在浏览器中重新登录');
-      await clearStaleLogin(page);
-    }
+    let state = await readAuthState(page);
+    let lastSafe = publicAuth(state);
+    let lastTag = state.tokenTag || null;
+    let verdict = null; // 当前凭据的验证结论
+    let verdictAt = 0;
+    let nonAuthTries = 0;
+    const clearedTags = new Set();
+    let done = false;
+    let method = null;
+    let unverified = false;
 
-    if (!done) {
-      log('INFO', '等待登录完成（最长 10 分钟）...');
-      const deadline = Date.now() + 10 * 60 * 1000;
-      while (Date.now() < deadline) {
+    log('INFO', '等待登录完成（最长 10 分钟）...');
+
+    while (Date.now() < deadline) {
+      state = await readAuthState(page);
+      const safe = publicAuth(state);
+      const tag = state.tokenTag || null;
+
+      if (JSON.stringify(safe) !== JSON.stringify(lastSafe)) {
+        log('INFO', '登录态变化', safe);
+        lastSafe = safe;
+      }
+
+      if (!state.loggedIn) {
+        // 未登录：不做任何探针，等待用户在浏览器里操作
+        verdict = null;
+        lastTag = null;
         await page.waitForTimeout(5000);
-        pv = await probeLoginState(page);
-        const safeState = publicAuth(pv.state);
-        const tag = pv.state.tokenTag || null;
-        if (tag && tag !== lastTag) {
-          lastTag = tag;
-          log('INFO', '检测到新的登录凭据，正在验证有效性...');
+        continue;
+      }
+
+      if (tag !== lastTag) {
+        // 发现新登录凭据（首次或用户刚完成登录）：重置验证状态并立即验证
+        lastTag = tag;
+        verdict = null;
+        nonAuthTries = 0;
+        log('INFO', '检测到新的登录凭据，开始验证有效性...');
+      }
+
+      const dueForProbe =
+        !verdict ||
+        (verdict.valid === null && !verdict.waiting && nonAuthTries < MAX_UNVERIFIED_PROBES && Date.now() - verdictAt >= REPROBE_MS);
+
+      if (dueForProbe) {
+        verdictAt = Date.now();
+        const probe = await readDirectStatus(page);
+        if (probe.ok) {
+          verdict = { valid: true, verified: true, via: 'direct' };
+        } else if (probe.code === 'NOT_LOGGED_IN') {
+          verdict = { valid: false, expired: true, probe };
+        } else {
+          // 非鉴权类失败（改版/超时/无 webpack）：回退 doCheck 判定
+          const chk = await doCheck(page);
+          if (chk.ok) verdict = { valid: true, verified: true, via: 'ui-check' };
+          else verdict = { valid: null, nonAuth: true, probeCode: probe.code, checkCode: chk.code };
         }
-        if (JSON.stringify(safeState) !== JSON.stringify(last)) {
-          log('INFO', '登录态变化', safeState);
-          last = safeState;
-        }
-        if (pv.valid) { done = true; break; }
-        if (pv.state.loggedIn && pv.reason === 'NOT_LOGGED_IN' && !clearedStale) {
-          clearedStale = true;
-          log('WARN', '缓存的登录态已过期，已清除过期缓存，请重新登录');
+        log('INFO', '登录有效性验证结果', {
+          result: verdict.valid === true ? 'valid' : (verdict.expired ? 'expired' : 'unverified'),
+          via: verdict.via || null,
+          probeCode: verdict.probe ? verdict.probe.code : verdict.probeCode || null,
+          checkCode: verdict.checkCode || null,
+        });
+      }
+
+      if (verdict && verdict.valid === true) {
+        done = true;
+        method = verdict.via;
+        break;
+      }
+
+      if (verdict && verdict.expired) {
+        if (!clearedTags.has(tag)) {
+          // 该 token 第一次被判过期：清缓存并刷新，让页面回到未登录态，用户才能重新输入验证码
+          clearedTags.add(tag);
+          log('WARN', '服务端判定当前登录凭据已过期，已清除本地登录缓存并刷新页面，请重新登录');
           await clearStaleLogin(page);
-          last = publicAuth(await readAuthState(page));
+          state = await readAuthState(page);
+          lastSafe = publicAuth(state);
+          verdict = null;
+          nonAuthTries = 0;
+          lastTag = state.tokenTag || null;
+          continue;
+        }
+        // 同一个过期 token 已清过一次仍出现：不重复清、不算已登录，仅等待新凭据
+        verdict = { valid: null, expired: true, waiting: true, probeCode: 'NOT_LOGGED_IN' };
+      }
+
+      if (verdict && verdict.valid === null) {
+        if (!verdict.waiting) {
+          nonAuthTries++;
+          if (nonAuthTries >= MAX_UNVERIFIED_PROBES) {
+            // 直连与 UI 判定都不可用（多为站点改版/网络受限），但本地凭据确实存在：
+            // 不把只读探针作为登录的唯一闸门，按“已登录（未验证）”接受并明确告警
+            log('WARN', `无法通过直连/UI 验证登录态（probe=${verdict.probeCode}/check=${verdict.checkCode}），但本地登录凭据已存在，按“已登录（未验证）”接受；请关注后续 check/doctor 结果`);
+            done = true;
+            unverified = true;
+            method = 'token-only';
+            break;
+          }
+          log('WARN', `登录凭据存在但状态查询暂不可用（probe=${verdict.probeCode}/check=${verdict.checkCode}），${Math.round(REPROBE_MS / 1000)}s 后重试（${nonAuthTries}/${MAX_UNVERIFIED_PROBES}）`);
         }
       }
+
+      await page.waitForTimeout(5000);
     }
 
     if (!done) {
       await shoot(page, 'login-timeout');
       log('ERROR', '登录超时或未检测到有效登录态');
-      return { ok: false, code: 'LOGIN_TIMEOUT', last };
+      return { ok: false, code: 'LOGIN_TIMEOUT', last: lastSafe };
+    }
+
+    if (unverified) {
+      log('INFO', '登录态已持久化至', PROFILE_DIR);
+      return { ok: true, code: 'LOGGED_IN_UNVERIFIED', via: method };
     }
 
     // 登录有效后校验签到链路（check 支持 UI 与直连接口两种状态查询）
-    log('INFO', '登录有效，验证签到链路...');
+    log('INFO', `登录有效（验证方式：${method}），校验签到链路...`);
     const check = await doCheck(page);
     log('INFO', '签到链路验证', check);
 
@@ -790,7 +894,7 @@ async function interactiveLogin() {
     }
 
     log('INFO', '登录态已持久化至', PROFILE_DIR);
-    return { ok: true, code: 'LOGGED_IN', check };
+    return { ok: true, code: 'LOGGED_IN', via: method, check };
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -817,11 +921,19 @@ async function setup() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'node_modules', 'playwright', 'package.json'), 'utf8'));
     installedVer = pkg.version || null;
-    // 版本号正确不代表文件完好：实际加载一次并检查 chromium 启动入口
-    const pw = require(path.join(ROOT, 'node_modules', 'playwright'));
-    pwUsable = !!(pw && pw.chromium && typeof pw.chromium.launchPersistentContext === 'function');
-  } catch (e) {
-    pwUsable = false;
+  } catch (e) {}
+  if (installedVer) {
+    // 版本号正确不代表文件完好；且不能用本进程 require（会缓存旧模块，npm ci 后仍指向旧代码）
+    try {
+      const chk = spawnSync(
+        process.execPath,
+        ['-e', "const pw=require('playwright');process.exit(pw&&pw.chromium&&typeof pw.chromium.launchPersistentContext==='function'?0:1)"],
+        { cwd: ROOT, timeout: 20000 }
+      );
+      pwUsable = chk.status === 0;
+    } catch (e) {
+      pwUsable = false;
+    }
   }
   let pinnedVer = null;
   try {
@@ -969,14 +1081,15 @@ const HELP_TEXT = [
 
 async function main() {
   // 用法错误必须在任何副作用（建目录、启动浏览器、签到）之前拦截
-  if (CLI.help) {
-    console.log(HELP_TEXT);
-    process.exit(0);
-  }
+  // 注意：错误优先于 --help（无论参数顺序，--help --bogus 与 --bogus --help 都退出 2）
   if (CLI.error) {
     // 用法错误直接写 stderr，不落日志、不创建目录、不启动浏览器
     console.error(`[ERROR] ${CLI.error}；使用 --help 查看用法`);
     process.exit(2);
+  }
+  if (CLI.help) {
+    console.log(HELP_TEXT);
+    process.exit(0);
   }
   const mode = CLI.mode === null ? 'signin' : CLI.mode;
 

@@ -19,10 +19,10 @@
 - **自愈**：Playwright 浏览器内核缺失时（依赖升级导致 revision 漂移）自动补装并重试一次。
 - **可观测**：每个模式输出 `{ok, code, ...}`；日志按账户分文件（超过 5MB 自动轮转），失败现场自动截图（保留 14 天后清理）。
 - **状态查询与自检同样走直连兜底**：`check` / `doctor` 在 UI 弹窗不可用时改调 `Points.getAiDailyRewardStatus` 只读查询，不再必然失败；`doctor` 未登录或查询失败会返回非 0 退出码。
-- **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”；直连领取报错（含 25s 超时）会先复查最终 `isSent`，已领则算成功；UI 弹窗错误态（含登录过期）按失败处理，不再误报 `ok: true`。
-- **严格参数校验**：未知命令、未知选项、多余位置参数、非法或缺失的 `--account`（含环境变量 `TDX_ACCOUNT`）全部退出码 2，绝不会默认去签到或静默切到账户 1；`--help` / `-h` 只打印用法并退出 0。
-- **过期登录缓存可重登**：`login` 先用直连查询验证 localStorage 缓存是否真正有效；若缓存过期会先清掉旧缓存并刷新页面，让浏览器回到登录界面，用户才能重新输入手机验证码。
-- **回归测试**：`npm test` 覆盖 CLI 参数校验（11 条用例，无需 Playwright/网络）。
+- **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”；直连领取报错（含 25s 超时）会先复查最终 `isSent`，已领则算成功；UI 弹窗错误态/缺少可识别按钮（含登录过期）在 `signin`/`check`/`doctor` 都按失败处理；点击领取按钮异常（遮挡/超时）不再抛异常，改走直连兜底/复查；UI 点击后未确认也会先直连复查一次。
+- **严格参数校验**：未知命令、未知选项、多余位置参数、非法/缺失/重复的 `--account`（含环境变量 `TDX_ACCOUNT`）全部退出码 2，绝不会默认去签到或静默切到账户 1；错误优先于 `--help`（`--help --bogus` 与 `--bogus --help` 都退出 2）；单独 `--help` / `-h` 打印用法并退出 0。
+- **过期登录缓存可重登**：`login` 只在发现新凭据（或首次进入/降频重试）时才探测，平时仅每 5s 读一次 localStorage；先用直连查询验证缓存，服务端判定过期则清除旧缓存并刷新页面，让浏览器回到登录界面重新输入验证码（每个 token 只清一次，检测到新 token 后可再次清）；直连因非鉴权原因失败时回退 `doCheck` 判定，仍无法验证则约 40s 宽限后按 `LOGGED_IN_UNVERIFIED` 接受并告警，不把只读探针作为唯一闸门。
+- **回归测试**：`npm test` 覆盖 CLI 参数校验（15 条用例，无需 Playwright/网络）。
 
 ## 工作原理
 
@@ -117,8 +117,9 @@ Linux / macOS cron：
 | `BROWSER_NOT_INSTALLED` | 浏览器内核缺失，自动补装也失败 | 手动 `node node_modules/playwright/cli.js install chromium` |
 | `NOT_LOGGED_IN` | 登录态缺失，或直连 TQL 返回登录过期（如 `-5162`） | 重新执行 `login.bat`（账户 N 用 `login<N>.bat`） |
 | `LOGIN_CHECK_FAILED` | 登录态已保存但签到链路校验失败 | 按附带 `check` 结果的错误码处理 |
+| `LOGGED_IN_UNVERIFIED` | 登录凭据已保存，但直连与 UI 状态查询都不可用（约 40s 宽限后仍未验证），按已登录接受并告警 | 退出码 0；请关注后续 `check` / `doctor` 结果，多为站点改版或网络受限 |
 | `SIGNIN_MODAL_NOT_FOUND` | 弹窗不可用、直连兜底也失败，且页面并非入口隐藏状态 | 看失败截图与日志 |
-| `MODAL_ERROR_STATE` | 弹窗内报错 | 看截图与日志 `errorTitle` |
+| `MODAL_ERROR_STATE` | 弹窗内报错，或弹窗打开但按钮/状态不可识别（`MODAL_INCOMPLETE`） | 看截图与日志 `errorTitle`；含登录过期文案时映射为 `NOT_LOGGED_IN` |
 | `CLAIM_BUTTON_NOT_FOUND` | 领取按钮改名 | 更新选择器（`.sign-btn--large`） |
 | `CLAIM_UNCONFIRMED` | UI 点击后状态未确认（现在按失败退出） | 看截图确认是否已领；次日复查 |
 | `SKIPPED_ENTRY_DISABLED` | 入口被隐藏且直连兜底失败 | 退出码 3，记为跳过 |

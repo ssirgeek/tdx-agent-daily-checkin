@@ -73,3 +73,15 @@ TQL 响应外层：`ErrorCode`（0 为成功，其余为错误码与 `ErrorInfo`
 - **清理范围**：日志轮转只轮转当前账户的日志文件；截图清理只删本脚本命名规则（`*-<timestamp>.png`）且超过 14 天的文件。
 - **setup 可用性检查**：除版本号一致外还会实际 `require('playwright')` 验证 `chromium.launchPersistentContext` 存在，文件损坏会触发 `npm ci`。
 - **测试**：`tests/cli.test.js`（`npm test`）覆盖 11 条 CLI 参数用例。
+
+## 2026-12-27 第三轮加固（登录验证不再单点依赖直连）
+
+- **login 验证策略**：每 5s 只读 `localStorage` 判是否存在凭据；仅在「首次进入 / tokenTag 变化 / 降频重试点」才发 TQL 读取探针。
+  - 直连读状态成功 → 有效（`via=direct`）；
+  - 直连返回 `NOT_LOGGED_IN` → 过期：清 `MCP_AUTH_STATE_CACHE` 并刷新页面等待重新登录；同一 token 只清一次（`clearedTags`），检测到新 token 后可再次清；
+  - 直连非鉴权失败（改版/超时/无 webpack）→ 回退 `doCheck()` 判定，通过即有效（`via=ui-check`）；
+  - `doCheck()` 也失败 → 不立即判死：每 20s 重试、最多 3 次（约 40s 宽限），之后若凭据仍存在按 `LOGGED_IN_UNVERIFIED` 接受并告警，避免只读探针成为登录唯一闸门。
+- **领取按钮保护**：`doSignin` 的领取按钮点击改用 `safeClick()`；点击异常返回 `CLAIM_UNCONFIRMED` 前先走 `doDirectApiSignin` 兜底；UI 点击后未确认同样先直连复查/补领。
+- **check 弹窗完整性**：弹窗打开但 `buttonText/buttonDoneClass/buttonDisabled` 全无时判 `MODAL_ERROR_STATE`（`MODAL_INCOMPLETE`），不再 `ok: true`。
+- **CLI 一致性**：错误优先于 `--help`（顺序无关）；重复 `--account` 报错退出 2；新增 4 条测试（共 15 条）。
+- **setup 模块缓存**：Playwright 可用性检查改用子进程 `node -e` 实际加载，避免本进程缓存旧模块。

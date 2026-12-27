@@ -28,6 +28,10 @@ const cases = [
   { name: '--account 非法字符退出 2', args: ['check', '--account', 'bad!'], code: 2 },
   { name: '环境变量 TDX_ACCOUNT 非法退出 2', args: ['check'], env: { TDX_ACCOUNT: 'bad!' }, code: 2 },
   { name: '--account=2 --help 仍退出 0', args: ['--account=2', '--help'], code: 0 },
+  { name: '--help --bogus 与顺序无关退出 2', args: ['--help', '--bogus'], code: 2 },
+  { name: '--bogus --help 退出 2', args: ['--bogus', '--help'], code: 2 },
+  { name: '重复 --account=2 --account=3 退出 2', args: ['check', '--account=2', '--account=3'], code: 2 },
+  { name: '重复 --account 2 --account 3 退出 2', args: ['check', '--account', '2', '--account', '3'], code: 2 },
 ];
 
 let failed = 0;
