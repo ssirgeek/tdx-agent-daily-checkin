@@ -76,12 +76,22 @@ TQL 响应外层：`ErrorCode`（0 为成功，其余为错误码与 `ErrorInfo`
 
 ## 2026-12-27 第三轮加固（登录验证不再单点依赖直连）
 
-- **login 验证策略**：每 5s 只读 `localStorage` 判是否存在凭据；仅在「首次进入 / tokenTag 变化 / 降频重试点」才发 TQL 读取探针。
+- **login 验证策略**：每 5s 只读 `localStorage` 判是否存在凭据；仅在「首次进入 / tokenTag 变化 / 降频重试点（20s 间隔，最多 3 次）」才发 TQL 读取探针。
   - 直连读状态成功 → 有效（`via=direct`）；
   - 直连返回 `NOT_LOGGED_IN` → 过期：清 `MCP_AUTH_STATE_CACHE` 并刷新页面等待重新登录；同一 token 只清一次（`clearedTags`），检测到新 token 后可再次清；
-  - 直连非鉴权失败（改版/超时/无 webpack）→ 回退 `doCheck()` 判定，通过即有效（`via=ui-check`）；
+  - 直连非鉴权失败（改版/超时/无 webpack）→ 回退轻量 `probeUiStatus()`（不 openApp/不刷新页面，避免打断登录），通过即有效（`via=ui-check`）；若 UI 明确返回 `NOT_LOGGED_IN` 同样归为过期并清缓存；
   - `doCheck()` 也失败 → 不立即判死：每 20s 重试、最多 3 次（约 40s 宽限），之后若凭据仍存在按 `LOGGED_IN_UNVERIFIED` 接受并告警，避免只读探针成为登录唯一闸门。
 - **领取按钮保护**：`doSignin` 的领取按钮点击改用 `safeClick()`；点击异常返回 `CLAIM_UNCONFIRMED` 前先走 `doDirectApiSignin` 兜底；UI 点击后未确认同样先直连复查/补领。
 - **check 弹窗完整性**：弹窗打开但 `buttonText/buttonDoneClass/buttonDisabled` 全无时判 `MODAL_ERROR_STATE`（`MODAL_INCOMPLETE`），不再 `ok: true`。
 - **CLI 一致性**：错误优先于 `--help`（顺序无关）；重复 `--account` 报错退出 2；新增 4 条测试（共 15 条）。
 - **setup 模块缓存**：Playwright 可用性检查改用子进程 `node -e` 实际加载，避免本进程缓存旧模块。
+
+## 2026-12-27 第四轮修正
+
+- **未验证宽限计数位置**：`nonAuthTries` 只在真正发起探测且直连+UI 均为非鉴权失败时递增（不再每 5s 自增），实际节奏为首探 + 20s + 20s（约 40s）后按 `LOGGED_IN_UNVERIFIED` 接受。
+- **UI 未登录结论处理**：直连非鉴权失败回退 `probeUiStatus()` 时，若返回 `NOT_LOGGED_IN` 归为 `expired`（清缓存重登），不再被当作未验证放行。
+- **弹窗报错/不完整也走直连**：`doSignin` 的 `errorTitle`/缺按钮分支与 `doCheck` 的 `errorTitle`/`MODAL_INCOMPLETE` 分支都会先调用直连（领取或只读查询）复查/兜底，直连失败才按 `NOT_LOGGED_IN` 或 `MODAL_ERROR_STATE` / `CLAIM_UNCONFIRMED` 退出。
+- **轻量登录探测**：`login` 探针回退不再调用会 `openApp` 刷新页面的 `doCheck()`，改用 `probeUiStatus()`（仅尝试打开弹窗读取状态），避免在用户登录过程中重载页面。
+- **错误信息截断**：`safeClick` 返回/记录的点击错误仅保留首行、≤300 字符，避免 Playwright 长堆栈进日志。
+- **保留命令名**：`--account` 值不允许等于命令名（`setup/login/check/signin/doctor/selftest`），`--account check` 报错退出 2（防止漏写账户号导致默认签到）。
+- **测试**：`tests/cli.test.js` 增至 17 条。

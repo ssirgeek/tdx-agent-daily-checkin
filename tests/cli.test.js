@@ -32,6 +32,8 @@ const cases = [
   { name: '--bogus --help 退出 2', args: ['--bogus', '--help'], code: 2 },
   { name: '重复 --account=2 --account=3 退出 2', args: ['check', '--account=2', '--account=3'], code: 2 },
   { name: '重复 --account 2 --account 3 退出 2', args: ['check', '--account', '2', '--account', '3'], code: 2 },
+  { name: '--account check 被当作漏写账户号退出 2', args: ['--account', 'check'], code: 2 },
+  { name: 'check --account check 同样拒绝命令名作账户 退出 2', args: ['check', '--account', 'check'], code: 2 },
 ];
 
 let failed = 0;

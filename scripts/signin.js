@@ -46,6 +46,8 @@ const ROOT = path.resolve(__dirname, '..');
 // 账户 1（默认）沿用历史 profile 与日志；账户 N 使用 .browser-profile-<id> 与 logs/signin-<id>.log。
 // 任何未知选项、多余位置参数、非法 --account 一律报错退出（退出码 2），
 // 绝不默认去签到，也不静默回退到账户 1。--help 打印用法后退出 0。
+const VALID_MODES = ['setup', 'login', 'check', 'signin', 'doctor', 'selftest'];
+
 function parseCli(argv) {
   const res = { mode: null, account: '1', help: false, error: null };
   let rawAccount;
@@ -92,7 +94,12 @@ function parseCli(argv) {
   if (accountProvided) {
     const s = String(rawAccount == null ? '' : rawAccount).trim();
     if (/^[A-Za-z0-9_-]{1,16}$/.test(s)) {
-      res.account = s;
+      if (VALID_MODES.includes(s.toLowerCase())) {
+        // 防止 `--account check` 这类漏写账户号的输入被当成账户名并默认执行签到
+        fail(`--account 值不能是命令名：${s}（是否漏了账户编号？）`);
+      } else {
+        res.account = s;
+      }
     } else {
       const shown = rawAccount == null || String(rawAccount) === '' ? '(empty)' : String(rawAccount);
       fail(`无效的 --account 值：${shown}（只允许 1-16 位字母、数字、下划线、短横线）`);
@@ -469,13 +476,14 @@ async function readDirectStatus(page) {
  * 打开签到弹窗。
  * 入口在不同页面版本中位置不同（侧边栏 / 设置面板），故按多策略依次尝试。
  */
-/** 安全点击：元素被遮挡 / 不可点 / 超时都不抛异常，返回错误信息字符串（成功返回 null） */
+/** 安全点击：元素被遮挡 / 不可点 / 超时都不抛异常，返回截断后的错误信息字符串（成功返回 null） */
 async function safeClick(locator, timeout = 10000) {
   try {
     await locator.click({ timeout });
     return null;
   } catch (e) {
-    return e && e.message ? e.message : String(e);
+    const msg = e && e.message ? String(e.message) : String(e);
+    return msg.split(/\r?\n/)[0].slice(0, 300);
   }
 }
 
@@ -565,6 +573,34 @@ async function readModalState(page) {
   });
 }
 
+/**
+ * 轻量 UI 状态探测：不开新页面、不刷新（不调用 openApp），只尝试打开弹窗并读取状态。
+ * 供 login 验证在直连非鉴权失败时回退判定用，避免整页 reload 打断用户正在进行的登录操作。
+ */
+async function probeUiStatus(page) {
+  const opened = await openSigninModal(page);
+  if (!opened.ok) return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND' };
+  const st = await readModalState(page);
+  const errText = [st.errorTitle, st.errorDesc].filter(Boolean).join(' ');
+  if (st.errorTitle) {
+    return {
+      ok: false,
+      code: isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE',
+      errorTitle: st.errorTitle,
+    };
+  }
+  if (!(st.buttonText || st.buttonDoneClass || st.buttonDisabled)) {
+    return { ok: false, code: 'MODAL_ERROR_STATE', errorTitle: 'MODAL_INCOMPLETE' };
+  }
+  return {
+    ok: true,
+    code: 'STATUS',
+    signedToday: !!(st.buttonDoneClass || st.buttonDisabled),
+    buttonText: st.buttonText,
+    rewardAmount: st.rewardAmount,
+  };
+}
+
 /** 核心：执行签到（打开弹窗 -> 点领取 -> 读取结果） */
 async function doSignin(page) {
   const auth = await readAuthState(page);
@@ -596,12 +632,16 @@ async function doSignin(page) {
   const before = await readModalState(page);
   log('INFO', '签到前弹窗状态', before);
 
-  // 弹窗报错（登录态失效 / 网络异常）：优先按错误处理，不能因为按钮状态误判为成功
+  // 弹窗报错（登录态失效 / 网络异常）：先尝试直连兜底，直连也失败再按错误处理
   if (before.errorTitle) {
+    log('WARN', `签到弹窗报错（${before.errorTitle}），改走直连接口兜底`);
+    const direct = await doDirectApiSignin(page);
+    log(direct.ok ? 'INFO' : 'WARN', '弹窗报错后的直连兜底结果', direct);
+    if (direct.ok) return { ...direct, via: 'direct-api' };
     const shot = await shoot(page, 'modal-error');
     const errText = [before.errorTitle, before.errorDesc].filter(Boolean).join(' ');
-    const code = isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE';
-    return { ok: false, code, state: before, shot };
+    const code = direct.code === 'NOT_LOGGED_IN' || isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE';
+    return { ok: false, code, state: before, direct, shot };
   }
 
   // 已签到：按钮 disabled 或带 done 类
@@ -611,8 +651,18 @@ async function doSignin(page) {
 
   const btn = page.locator('button.sign-btn--large').first();
   if ((await btn.count().catch(() => 0)) === 0) {
+    log('WARN', '签到弹窗缺少领取按钮，改走直连接口兜底');
+    const direct = await doDirectApiSignin(page);
+    log(direct.ok ? 'INFO' : 'WARN', '缺少按钮后的直连兜底结果', direct);
+    if (direct.ok) return { ...direct, via: 'direct-api' };
     const shot = await shoot(page, 'claim-btn-not-found');
-    return { ok: false, code: 'CLAIM_BUTTON_NOT_FOUND', state: before, shot };
+    return {
+      ok: false,
+      code: direct.code === 'NOT_LOGGED_IN' ? 'NOT_LOGGED_IN' : 'CLAIM_BUTTON_NOT_FOUND',
+      state: before,
+      direct,
+      shot,
+    };
   }
 
   log('INFO', `点击领取（按钮文案：${before.buttonText}）`);
@@ -672,6 +722,22 @@ async function doSignin(page) {
   };
 }
 
+function buildDirectStatusResult(direct, safeAuth, extra) {
+  const d = direct.data || {};
+  return {
+    ok: true,
+    code: 'STATUS',
+    source: 'direct-api',
+    auth: safeAuth,
+    signedToday: String(d.isSent) === '1',
+    rewardDate: d.rewardDate || null,
+    sentTime: d.sentTime || null,
+    points: d.points,
+    balanceType: d.balanceType || null,
+    ...(extra || {}),
+  };
+}
+
 /** 只读诊断：查询今日签到状态 */
 async function doCheck(page) {
   await openApp(page);
@@ -683,15 +749,29 @@ async function doCheck(page) {
   if (opened.ok) {
     const state = await readModalState(page);
     const errText = [state.errorTitle, state.errorDesc].filter(Boolean).join(' ');
-    if (state.errorTitle) {
+    const incomplete = !state.errorTitle && !(state.buttonText || state.buttonDoneClass || state.buttonDisabled);
+    if (state.errorTitle || incomplete) {
+      // 弹窗报错或内容不完整：先走直连只读复查，直连也失败才判错
+      log('WARN', incomplete ? '签到弹窗内容不完整（无按钮/状态），尝试直连只读复查' : `签到弹窗报错（${state.errorTitle}），尝试直连只读复查`);
+      const direct = await readDirectStatus(page);
+      if (direct.ok) {
+        return buildDirectStatusResult(direct, safeAuth, {
+          opened,
+          note: incomplete ? 'MODAL_INCOMPLETE_FALLBACK_DIRECT' : 'MODAL_ERROR_FALLBACK_DIRECT',
+        });
+      }
       const shot = await shoot(page, 'modal-error');
-      const code = isAuthExpiredMessage(errText) ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE';
-      return { ok: false, code, source: 'ui', auth: safeAuth, errorTitle: state.errorTitle, errorDesc: state.errorDesc, shot };
-    }
-    if (!(state.buttonText || state.buttonDoneClass || state.buttonDisabled)) {
-      // 弹窗容器在但按钮/状态不可识别（未渲染完成或改版），不能当作查询成功
-      const shot = await shoot(page, 'modal-error');
-      return { ok: false, code: 'MODAL_ERROR_STATE', source: 'ui', auth: safeAuth, errorTitle: 'MODAL_INCOMPLETE', shot };
+      const authExpired = direct.code === 'NOT_LOGGED_IN' || (!incomplete && isAuthExpiredMessage(errText));
+      return {
+        ok: false,
+        code: authExpired ? 'NOT_LOGGED_IN' : 'MODAL_ERROR_STATE',
+        source: 'ui',
+        auth: safeAuth,
+        errorTitle: state.errorTitle || 'MODAL_INCOMPLETE',
+        errorDesc: state.errorDesc,
+        direct,
+        shot,
+      };
     }
     const menu = await readMenuSignState(page).catch(() => null);
     const signed = state.buttonDoneClass || state.buttonDisabled;
@@ -711,21 +791,7 @@ async function doCheck(page) {
 
   // 弹窗不可用（如官方隐藏网页入口）：走页面内直连接口只读查询状态
   const direct = await readDirectStatus(page);
-  if (direct.ok) {
-    const d = direct.data || {};
-    return {
-      ok: true,
-      code: 'STATUS',
-      source: 'direct-api',
-      auth: safeAuth,
-      signedToday: String(d.isSent) === '1',
-      rewardDate: d.rewardDate || null,
-      sentTime: d.sentTime || null,
-      points: d.points,
-      balanceType: d.balanceType || null,
-      opened,
-    };
-  }
+  if (direct.ok) return buildDirectStatusResult(direct, safeAuth, { opened });
   if (direct.code === 'NOT_LOGGED_IN') {
     return { ok: false, code: 'NOT_LOGGED_IN', auth: safeAuth, opened, direct };
   }
@@ -817,17 +883,39 @@ async function interactiveLogin() {
         } else if (probe.code === 'NOT_LOGGED_IN') {
           verdict = { valid: false, expired: true, probe };
         } else {
-          // 非鉴权类失败（改版/超时/无 webpack）：回退 doCheck 判定
-          const chk = await doCheck(page);
-          if (chk.ok) verdict = { valid: true, verified: true, via: 'ui-check' };
-          else verdict = { valid: null, nonAuth: true, probeCode: probe.code, checkCode: chk.code };
+          // 非鉴权类失败（改版/超时/无 webpack）：回退轻量 UI 探测（不刷新页面、不打断用户操作）
+          const chk = await probeUiStatus(page);
+          if (chk.ok) {
+            verdict = { valid: true, verified: true, via: 'ui-check' };
+          } else if (chk.code === 'NOT_LOGGED_IN') {
+            // UI 明确判定未登录/过期：同样按过期处理，清缓存等待重登
+            verdict = { valid: false, expired: true, probe, probeUi: chk };
+          } else {
+            // 计数只在真正失败的一次探测里递增（不在每轮 5s 循环里递增）
+            nonAuthTries++;
+            verdict = { valid: null, nonAuth: true, probeCode: probe.code, checkCode: chk.code, tries: nonAuthTries };
+          }
         }
         log('INFO', '登录有效性验证结果', {
           result: verdict.valid === true ? 'valid' : (verdict.expired ? 'expired' : 'unverified'),
           via: verdict.via || null,
           probeCode: verdict.probe ? verdict.probe.code : verdict.probeCode || null,
           checkCode: verdict.checkCode || null,
+          tries: verdict.tries || undefined,
         });
+
+        if (verdict.nonAuth) {
+          if (nonAuthTries >= MAX_UNVERIFIED_PROBES) {
+            // 直连与 UI 判定都不可用（多为站点改版/网络受限），但本地凭据确实存在：
+            // 不把只读探针作为登录的唯一闸门，按“已登录（未验证）”接受并明确告警
+            log('WARN', `无法通过直连/UI 验证登录态（probe=${verdict.probeCode}/check=${verdict.checkCode}），但本地登录凭据已存在，按“已登录（未验证）”接受；请关注后续 check/doctor 结果`);
+            done = true;
+            unverified = true;
+            method = 'token-only';
+            break;
+          }
+          log('WARN', `登录凭据存在但状态查询暂不可用（probe=${verdict.probeCode}/check=${verdict.checkCode}），${Math.round(REPROBE_MS / 1000)}s 后重试（${nonAuthTries}/${MAX_UNVERIFIED_PROBES}）`);
+        }
       }
 
       if (verdict && verdict.valid === true) {
@@ -840,7 +928,7 @@ async function interactiveLogin() {
         if (!clearedTags.has(tag)) {
           // 该 token 第一次被判过期：清缓存并刷新，让页面回到未登录态，用户才能重新输入验证码
           clearedTags.add(tag);
-          log('WARN', '服务端判定当前登录凭据已过期，已清除本地登录缓存并刷新页面，请重新登录');
+          log('WARN', '服务端/UI 判定当前登录凭据已过期，已清除本地登录缓存并刷新页面，请重新登录');
           await clearStaleLogin(page);
           state = await readAuthState(page);
           lastSafe = publicAuth(state);
@@ -851,22 +939,6 @@ async function interactiveLogin() {
         }
         // 同一个过期 token 已清过一次仍出现：不重复清、不算已登录，仅等待新凭据
         verdict = { valid: null, expired: true, waiting: true, probeCode: 'NOT_LOGGED_IN' };
-      }
-
-      if (verdict && verdict.valid === null) {
-        if (!verdict.waiting) {
-          nonAuthTries++;
-          if (nonAuthTries >= MAX_UNVERIFIED_PROBES) {
-            // 直连与 UI 判定都不可用（多为站点改版/网络受限），但本地凭据确实存在：
-            // 不把只读探针作为登录的唯一闸门，按“已登录（未验证）”接受并明确告警
-            log('WARN', `无法通过直连/UI 验证登录态（probe=${verdict.probeCode}/check=${verdict.checkCode}），但本地登录凭据已存在，按“已登录（未验证）”接受；请关注后续 check/doctor 结果`);
-            done = true;
-            unverified = true;
-            method = 'token-only';
-            break;
-          }
-          log('WARN', `登录凭据存在但状态查询暂不可用（probe=${verdict.probeCode}/check=${verdict.checkCode}），${Math.round(REPROBE_MS / 1000)}s 后重试（${nonAuthTries}/${MAX_UNVERIFIED_PROBES}）`);
-        }
       }
 
       await page.waitForTimeout(5000);
@@ -1063,8 +1135,6 @@ async function doctor() {
   }
   return report;
 }
-
-const VALID_MODES = ['setup', 'login', 'check', 'signin', 'doctor', 'selftest'];
 
 const HELP_TEXT = [
   '用法：node scripts/signin.js [setup|login|check|signin|doctor] [--account <id>]',
