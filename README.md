@@ -1,0 +1,138 @@
+# 通达信智能体广场 · 每日签到自动化
+
+> 把「只能每天在手机 App 里手工点一下」的通达信积分签到，恢复成定时自动领取。
+
+## 背景：网页端入口下线，手工点击成了每日负担
+
+- 原来的通达信智能体广场每日签到（领取 AI 积分）是在**网页端**（`https://agent.tdx.com.cn`）完成的，打开页面点一下即可。
+- **自 2026-11-27 起**，官方隐藏了网页端的「每日签到」入口，网页上不再能签到，**只能在通达信手机客户端里手工点击领取**。
+- 本项目对此做了研究，结论是：**网页端只是把入口藏了起来，签到功能本身并没有下线**——原网页端的前端代码里仍完整保留着签到实现（页面源码里留着官方注释「暂时关闭每日签到入口，保留功能实现便于恢复」），后端 TQL 接口 `Points.sendAiDailyReward` 也照常可用。
+- 因此本项目的解决方法是：**在已登录的页面上下文里，直接调用原网页端代码中隐藏的签到实现**，复用站点自身的登录态与协议完成查询与领取，把「每天拿手机手工点」变成定时自动执行。
+
+> 这就是本项目存在的意义：不是重新实现签到逻辑，而是找回并利用原网页端被隐藏的签到能力。
+
+## 特性
+
+- **双路径**：优先走原 UI 路径（用户菜单 → 「每日签到」→ 领取按钮，官方一旦恢复入口即自动恢复使用）；入口被隐藏时改走**原网页端隐藏实现的直连兜底**（调用页面内 webpack 模块导出的 `Points.getAiDailyRewardStatus` / `Points.sendAiDailyReward`）。
+- **多账户**：`--account 1`（默认）用 `.browser-profile/`，`--account N` 用 `.browser-profile-<N>/`，登录态物理隔离，互不影响。
+- **幂等**：今天已签到返回 `ALREADY_SIGNED` / `ALREADY_SIGNED_API`，重复运行无副作用，可安全配置多个补签时间点。
+- **自愈**：Playwright 浏览器内核缺失时（依赖升级导致 revision 漂移）自动补装并重试一次。
+- **可观测**：每个模式输出 `{ok, code, ...}`；日志按账户分文件，失败自动截图到 `logs/screenshots/`。
+
+## 工作原理
+
+| 项 | 结论 |
+|---|---|
+| 签到接口 | 通达信私有 TQL 协议：`Points.sendAiDailyReward`（领取）、`Points.getAiDailyRewardStatus`（查询）、`Points.getAiWeeklySignStatus`（周历） |
+| 传输层 | protobuf over WebSocket → `pul.tdx.com.cn`，没有可直接 curl 的 HTTP 接口 |
+| 鉴权 | 通达信账号登录（手机号 + 短信验证码）；登录态存于页面 `localStorage` 的 `MCP_AUTH_STATE_CACHE`（`tdxid` + `token`），由持久化浏览器档案保存 |
+| 网页端 UI | 左下角 `.user-details` → `.user-menu-sign-label` → 弹窗 `.sign-modal` → `button.sign-btn--large`（入口隐藏后这些节点不再渲染） |
+| 隐藏实现 | 网页端 JS bundle 仍导出 `callTql`（函数不在 `window` 上，需在页面上下文取回 webpack `require` 按源码特征定位），其 `Points.*` 调用即原签到逻辑 |
+| 奖励 | 每日 100 AI 积分，与交易日无关；连续签到按天累计 |
+
+**直连兜底怎么工作**：`scripts/signin.js` 的 `doDirectApiSignin()` 在页面上下文里找到 `webpackChunk*` 的 `push` 回调拿到 `require`，遍历模块源码定位导出 `callTql:` 的模块，然后按原网页端代码相同的调用方式执行 `callTql("Points.getAiDailyRewardStatus", [{}])` → 未签则 `callTql("Points.sendAiDailyReward", [{}])` → 再查一次确认 `isSent === "1"`。模块 id 与混淆名随构建变化，因此全部动态解析、不写死。
+
+更细的接口字段、TQL 响应结构与 DOM 选择器见 [docs/api-notes.md](docs/api-notes.md)。
+
+## 目录结构
+
+```
+.
+├── package.json              # 依赖：playwright 1.63.0（锁定版本）
+├── package-lock.json
+├── scripts/
+│   ├── signin.js             # 主脚本：setup / login / check / signin / doctor
+│   ├── install.bat           # 一键安装（依赖 + 浏览器内核）
+│   ├── login.bat             # 账户 1 首次 / 重新登录
+│   ├── login2.bat            # 账户 2 首次 / 重新登录
+│   ├── check.bat             # 账户 1 查状态（只读）
+│   ├── check2.bat            # 账户 2 查状态（只读）
+│   └── signin-now.bat        # 立即签到一次（人工验证）
+└── docs/api-notes.md         # 接口 / 选择器 / 响应结构笔记
+```
+
+运行后会在本地生成（已被 `.gitignore` 忽略，不会入库）：`.browser-profile*/`（登录态）、`logs/`（日志与截图）。
+
+## 安装与部署（新机器）
+
+1. 安装 [Node.js](https://nodejs.org/) 20+（Playwright 1.63 要求 `node >= 20`）
+2. 双击 `scripts\install.bat`（等价 `node scripts/signin.js setup`：安装依赖 + 下载 Chromium，约 300MB）
+3. 双击 `scripts\login.bat`，在弹出的浏览器窗口完成**手机号 + 短信验证码**登录；脚本检测到登录成功后自动保存登录态
+4. 双击 `scripts\check.bat` 确认链路正常
+5. 双击 `scripts\signin-now.bat` 验证一次签到
+
+> `.browser-profile*/` 含登录 Token，**切勿提交或外传**；换机器需重新登录。
+
+## 命令行用法
+
+```bash
+node scripts/signin.js setup     # 初始化：装依赖 + 浏览器内核 + 建目录
+node scripts/signin.js login     # 人工登录（浏览器窗口最长保持 10 分钟）
+node scripts/signin.js check     # 只读：查询今日签到状态
+node scripts/signin.js signin    # 签到（定时任务调用这个）
+node scripts/signin.js doctor    # 环境自检：依赖/浏览器/登录态/弹窗
+```
+
+多账户加 `--account <id>`（或环境变量 `TDX_ACCOUNT`）：
+
+```bash
+node scripts/signin.js login  --account 2
+node scripts/signin.js signin --account 2
+```
+
+**退出码**：`0` 成功 / 今日已签；`1` 失败；`3` 跳过（入口隐藏且直连兜底也失败，非故障）。
+
+## 定时执行
+
+Windows 任务计划程序每日固定时间运行：
+
+```powershell
+schtasks /Create /TN "TDX-Daily-Signin" /SC DAILY /ST 01:30 ^
+  /TR "cmd /c cd /d C:\Tools\tdx-signin && node scripts\signin.js signin >> logs\cron.log 2>&1"
+```
+
+Linux / macOS cron：
+
+```
+30 1 * * * cd /path/to/tdx-signin && node scripts/signin.js signin >> logs/cron.log 2>&1
+```
+
+多账户时对每个账户各配一条（`--account 2` …），或包一层循环。
+
+## 失败排查
+
+日志：`logs/signin.log`（账户 N 为 `logs/signin-<N>.log`），截图：`logs/screenshots/`。
+
+| 错误码 | 含义 | 处理 |
+|---|---|---|
+| `PLAYWRIGHT_NOT_INSTALLED` | 依赖未装 | `node scripts/signin.js setup` 或 `npm install` |
+| `BROWSER_NOT_INSTALLED` | 浏览器内核缺失，自动补装也失败 | 手动 `node node_modules/playwright/cli.js install chromium` |
+| `NOT_LOGGED_IN` | 登录态失效（Token 过期） | 重新执行 `login.bat`（或 `login2.bat`） |
+| `SIGNIN_MODAL_NOT_FOUND` | 页面改版 / 加载超时 / 实为未登录 | 看截图；若右上角是「登录/注册」按 `NOT_LOGGED_IN` 处理 |
+| `MODAL_ERROR_STATE` | 弹窗内报错 | 看截图与日志 `errorTitle` |
+| `CLAIM_BUTTON_NOT_FOUND` | 领取按钮改名 | 更新选择器（`.sign-btn--large`） |
+| `CLAIM_UNCONFIRMED` | 点击后状态未确认 | 多为已领取，观察次日日志 |
+| `SKIPPED_ENTRY_DISABLED` | 入口被隐藏且直连兜底失败 | 退出码 3，记为跳过 |
+| `DIRECT_API_*` | 直连兜底失败（`NO_WEBPACK` / `CALLTQL_NOT_FOUND` / `STATUS_FAILED` / `CLAIM_FAILED` …） | 站点重新构建后模块特征变化，需更新 `doDirectApiSignin()` 的定位逻辑 |
+
+## 环境注意事项
+
+- **`.bat` 必须 GBK + CRLF**：cmd.exe 按代码页 936 解码批处理。仓库中 `.bat` 按原始 GBK 字节保存（`.gitattributes` 设为 `-text`），`git clone` 与 GitHub “Download ZIP” 拿到的都是 GBK+CRLF；网页预览 `.bat` 中文乱码属正常。
+- **`signin.js` 注释只用 `//`**：部分 Node 构建只把首行 `#!/` 当 hashbang，`#` 注释会报 `SyntaxError`。改完跑 `node --check scripts/signin.js`。
+- **Playwright 锁定 `1.63.0`**：改依赖后重跑 `node scripts/signin.js doctor` 确认内核可用；不要随意清理 `%LOCALAPPDATA%\ms-playwright`。
+
+## 隐私与安全
+
+- 本仓库不含任何手机号、通达信账号（TDXID）、密码、Token、Cookie、登录态文件、运行日志或截图。
+- 登录态只存在本机 `.browser-profile*/`（Chromium 用户目录），已在 `.gitignore` 排除。
+- 脚本输出只含签到状态与积分字段，不打印 Token。
+
+## 免责声明
+
+- 非官方项目，与深圳市财富趋势科技股份有限公司无关。
+- 接口、DOM 与页面注释均来自公开前端代码（截至 2026-12），官方调整后脚本可能需同步更新。
+- 请仅用于自己的账号并合理使用；因使用本脚本产生的任何后果由使用者自行承担。
+
+## License
+
+[MIT](LICENSE)

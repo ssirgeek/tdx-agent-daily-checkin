@@ -1,0 +1,12 @@
+# 批处理入口在仓库中按原始字节保存（GBK + CRLF）。
+# 不要给 *.bat 设置 text / working-tree-encoding / eol 转换：
+#   - cmd.exe 按代码页 936 解码批处理，UTF-8 会乱码甚至拆行报错
+#   - 保持原始字节可让 git clone 与 GitHub "Download ZIP" 两种方式都拿到 GBK 文件
+# 代价：GitHub 网页预览 bat 中文会显示乱码，属正常现象。
+*.bat -text
+*.cmd -text
+
+# 其余文本统一 LF
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
