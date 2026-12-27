@@ -206,6 +206,47 @@ function installBrowserRuntime() {
   return { ok: r.status === 0, status: r.status, error: r.error ? r.error.message : null };
 }
 
+/**
+ * 解析代理地址（来自环境变量）：支持 http/https/socks5/socks4，
+ * 形如 http://host:port、http://user:pass@host:port、socks5://127.0.0.1:1080。
+ * Chromium 不读取 HTTP(S)_PROXY 环境变量，必须通过 Playwright 的 proxy 选项显式传入。
+ */
+function parseProxyString(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  let s = raw.trim();
+  if (!s) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'http://' + s;
+  try {
+    const u = new URL(s);
+    if (!u.hostname) return null;
+    const proto = u.protocol.replace(/:$/, '').toLowerCase();
+    let scheme;
+    if (proto === 'http' || proto === 'https') scheme = proto;
+    else if (proto === 'socks5' || proto === 'socks5h' || proto === 'socks') scheme = 'socks5';
+    else if (proto === 'socks4' || proto === 'socks4a') scheme = 'socks4';
+    else return null;
+    const out = { server: `${scheme}://${u.host}` };
+    if (u.username) out.username = decodeURIComponent(u.username);
+    if (u.password) out.password = decodeURIComponent(u.password);
+    return out;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 代理取值顺序：TDX_PROXY 优先，其次 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY（大小写均识别） */
+function resolveProxyConfig() {
+  const keys = ['TDX_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
+  for (const k of keys) {
+    const v = process.env[k];
+    if (v && String(v).trim()) {
+      const p = parseProxyString(String(v));
+      if (p) return p;
+    }
+  }
+  return null;
+}
+
 async function launchBrowser({ headless }) {
   ensureDirs();
   const launchOpts = {
@@ -215,6 +256,11 @@ async function launchBrowser({ headless }) {
     locale: 'zh-CN',
     timezoneId: 'Asia/Shanghai',
   };
+  const proxy = resolveProxyConfig();
+  if (proxy) {
+    launchOpts.proxy = proxy;
+    log('INFO', `使用代理：${proxy.server}${proxy.username ? '（带认证）' : ''}`);
+  }
 
   try {
     return await getChromium().launchPersistentContext(PROFILE_DIR, launchOpts);
@@ -271,9 +317,11 @@ function publicAuth(auth) {
   return { loggedIn: !!auth.loggedIn, hasToken: !!auth.hasToken, reason: auth.reason || null };
 }
 
-// 登录态过期 / 未登录类错误（TQL ErrorCode -5162 等）
+// 登录态过期 / 未登录类错误：
+// 实测站点未登录返回 ErrorCode=-1、文案「账号未登陆，功能禁止调用」（“登陆”不是“登录”），
+// 其它场景有 -5162 /「登录过期,请重新登录」；统一用 [录陆] 同时匹配两种写法。
 function isAuthExpiredMessage(msg) {
-  return /-5162|登录过期|登录失效|请重新登录|未登录|not\s*log(?:ged)?\s*in|unauthor|token.{0,16}(expired|invalid)/i.test(
+  return /-5162|登[录陆](?:已)?过期|登[录陆](?:已)?失效|未登[录陆]|请重新登[录陆]|not\s*log(?:ged)?\s*in|unauthor|token.{0,16}(expired|invalid)/i.test(
     String(msg || '')
   );
 }
@@ -1065,6 +1113,8 @@ async function doctor() {
     profileExists: fs.existsSync(PROFILE_DIR),
     ok: false,
   };
+  const proxyCfg = resolveProxyConfig();
+  report.proxy = proxyCfg ? proxyCfg.server : null;
 
   let installedVer = null;
   try {
@@ -1205,7 +1255,12 @@ async function main() {
   process.exit(exitCode);
 }
 
-main().catch((e) => {
-  log('ERROR', `脚本异常：${e && e.message}`, e && e.stack);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    log('ERROR', `脚本异常：${e && e.message}`, e && e.stack);
+    process.exit(1);
+  });
+}
+
+// 纯函数导出，供 tests/unit.test.js 做回归测试（require 本文件不会触发 main）
+module.exports = { parseCli, isAuthExpiredMessage, parseProxyString, resolveProxyConfig };

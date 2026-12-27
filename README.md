@@ -22,7 +22,7 @@
 - **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”；直连领取报错（含 25s 超时）会先复查最终 `isSent`，已领则算成功；UI 弹窗报错、内容不完整（缺按钮）或点击异常时，`signin`/`check` 会先直连复查/兜底再判失败；`doctor` 同样校验弹窗错误态与可识别按钮。
 - **严格参数校验**：未知命令、未知选项、多余位置参数、非法/缺失/重复的 `--account`（含环境变量 `TDX_ACCOUNT`）全部退出码 2，绝不会默认去签到或静默切到账户 1；`--account` 的值不能是命令名（如 `--account check` 会报错提示疑似漏写账户号）；错误优先于 `--help`（`--help --bogus` 与 `--bogus --help` 都退出 2）；单独 `--help` / `-h` 打印用法并退出 0。
 - **过期登录缓存可重登**：`login` 只在发现新凭据（或首次进入/降频重试）时才探测，平时仅每 5s 读一次 localStorage；先用直连查询验证缓存，服务端或 UI 判定过期则清除旧缓存并刷新页面，让浏览器回到登录界面重新输入验证码（每个 token 只清一次，检测到新 token 后可再次清）；直连因非鉴权原因失败时回退轻量 UI 探测 `probeUiStatus()`（不刷新页面、不打断操作），仍无法验证则按 **20s 间隔最多探测 3 次（约 40s 宽限）** 后按 `LOGGED_IN_UNVERIFIED` 接受并告警，不把只读探针作为唯一闸门。
-- **回归测试**：`npm test` 覆盖 CLI 参数校验（17 条用例，无需 Playwright/网络）。
+- **回归测试**：`npm test` 依次运行 `tests/cli.test.js`（17 条 CLI 参数用例）与 `tests/unit.test.js`（登录过期文案识别、代理解析等纯函数用例），均无需 Playwright/网络。
 
 ## 工作原理
 
@@ -78,7 +78,8 @@ node scripts/signin.js check     # 只读：查询今日签到状态（UI 弹窗
 node scripts/signin.js signin    # 签到（定时任务调用这个）
 node scripts/signin.js doctor    # 自检：依赖/浏览器/登录态/今日签到状态；未登录或查询失败退出码非 0
 node scripts/signin.js --help    # 用法说明（退出码 0）
-node tests/cli.test.js           # CLI 参数校验回归测试（npm test）
+node tests/cli.test.js           # CLI 参数校验回归测试（npm test 会连同 unit.test.js 一起跑）
+node tests/unit.test.js          # 纯函数测试：登录过期文案 / 代理解析
 ```
 
 多账户加 `--account <id>`（或环境变量 `TDX_ACCOUNT`）：
@@ -114,8 +115,8 @@ Linux / macOS cron：
 | 错误码 | 含义 | 处理 |
 |---|---|---|
 | `PLAYWRIGHT_NOT_INSTALLED` | 依赖未装 | `node scripts/signin.js setup`（`npm ci`） |
-| `BROWSER_NOT_INSTALLED` | 浏览器内核缺失，自动补装也失败 | 手动 `node node_modules/playwright/cli.js install chromium` |
-| `NOT_LOGGED_IN` | 登录态缺失，或直连 TQL 返回登录过期（如 `-5162`） | 重新执行 `login.bat`（账户 N 用 `login<N>.bat`） |
+| `BROWSER_NOT_INSTALLED` | 浏览器内核缺失，自动补装也失败 | 手动 `node node_modules/playwright/cli.js install chromium`；若下载器在 90% 左右被 CDN 断开（实测过），可重试或用 `curl` 手动下同版本文件放入 `%LOCALAPPDATA%\ms-playwright\` 对应目录，或设置镜像环境变量 `PLAYWRIGHT_DOWNLOAD_HOST` |
+| `NOT_LOGGED_IN` | 登录态缺失，或直连/UI 返回登录过期（实测未登录文案为 `ErrorCode=-1 账号未登陆，功能禁止调用`——注意站点用「登陆」；另有 `-5162 登录过期,请重新登录`） | 重新执行 `login.bat`（账户 N 用 `login<N>.bat`）；正则已同时匹配「登录 / 登陆」 |
 | `LOGIN_CHECK_FAILED` | 登录态已保存但签到链路校验失败 | 按附带 `check` 结果的错误码处理 |
 | `LOGGED_IN_UNVERIFIED` | 登录凭据已保存，但直连与 UI 状态查询都不可用（约 40s 宽限后仍未验证），按已登录接受并告警 | 退出码 0；请关注后续 `check` / `doctor` 结果，多为站点改版或网络受限 |
 | `SIGNIN_MODAL_NOT_FOUND` | 弹窗不可用、直连兜底也失败，且页面并非入口隐藏状态 | 看失败截图与日志 |
@@ -132,6 +133,22 @@ Linux / macOS cron：
 - **`signin.js` 注释只用 `//`**：部分 Node 构建只把首行 `#!/` 当 hashbang，`#` 注释会报 `SyntaxError`。改完跑 `node --check scripts/signin.js`。
 - **Playwright 锁定 `1.63.0`**：`setup` 使用 `npm ci` 严格按 `package-lock.json` 安装，不升级依赖也不改写 lock；改依赖后重跑 `node scripts/signin.js doctor` 确认内核可用；不要随意清理 `%LOCALAPPDATA%\ms-playwright`。
 - **Node 版本**：要求 Node 20+（`setup` 会检查主版本并在过低时报 `NODE_VERSION_TOO_OLD`）。
+
+## 网络与代理
+
+Chromium **不会读取** `HTTP(S)_PROXY` 环境变量（Playwright 启动的浏览器默认直连），在必须走代理的网络里会 `ERR_TUNNEL_CONNECTION_FAILED`。脚本已做适配：启动浏览器前读取代理环境变量并传给 Playwright 的 `proxy` 选项。
+
+支持的环境变量（按优先级）：`TDX_PROXY` → `HTTPS_PROXY`/`https_proxy` → `HTTP_PROXY`/`http_proxy` → `ALL_PROXY`/`all_proxy`。
+
+支持的形式：`http://host:port`、`http://user:pass@host:port`（账号密码可 URL 编码）、`socks5://host:port`、`socks4://host:port`；省略协议默认 `http://`。示例：
+
+```powershell
+# 仅本脚本走代理（不设置系统代理）
+$env:TDX_PROXY = 'http://127.0.0.1:7890'
+node scripts/signin.js doctor
+```
+
+`doctor` 报告的 `proxy` 字段会显示实际生效的代理地址（不含账号密码）；日志中的「使用代理」也只打印 `server` 与是否带认证。
 
 ## 隐私与安全
 

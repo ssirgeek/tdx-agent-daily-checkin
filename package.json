@@ -9,7 +9,7 @@
     "check": "node scripts/signin.js check",
     "signin": "node scripts/signin.js signin",
     "doctor": "node scripts/signin.js doctor",
-    "test": "node tests/cli.test.js"
+    "test": "node tests/cli.test.js && node tests/unit.test.js"
   },
   "license": "MIT",
   "dependencies": {

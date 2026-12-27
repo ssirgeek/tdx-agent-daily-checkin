@@ -95,3 +95,10 @@ TQL 响应外层：`ErrorCode`（0 为成功，其余为错误码与 `ErrorInfo`
 - **错误信息截断**：`safeClick` 返回/记录的点击错误仅保留首行、≤300 字符，避免 Playwright 长堆栈进日志。
 - **保留命令名**：`--account` 值不允许等于命令名（`setup/login/check/signin/doctor/selftest`），`--account check` 报错退出 2（防止漏写账户号导致默认签到）。
 - **测试**：`tests/cli.test.js` 增至 17 条。
+
+## 2026-12-27 实测修正（真实站点验证反馈）
+
+- **未登录错误文案**：站点未登录时 TQL 返回 `ErrorCode=-1`、文案「账号未登陆，功能禁止调用」（用「登陆」不是「登录」）。`isAuthExpiredMessage()` 正则已改为 `登[录陆](?:已)?过期 / 登[录陆](?:已)?失效 / 未登[录陆] / 请重新登[录陆] / -5162 / not logged in / token expired`，同时覆盖两种写法。
+- **代理支持**：Chromium 不读 `HTTP(S)_PROXY` 环境变量，必须经 Playwright `proxy` 选项传入。`resolveProxyConfig()` 依次读取 `TDX_PROXY → HTTPS_PROXY/https_proxy → HTTP_PROXY/http_proxy → ALL_PROXY/all_proxy`，`parseProxyString()` 支持 `http/https/socks5/socks4` 及 `user:pass@` 认证（URL 编码会解码），只把 `server` 与是否带认证写日志，`doctor` 报告 `proxy` 字段为 server。
+- **setup 下载器已知形态**：Playwright 下载器在部分网络于 ~90% 被 CDN 断开并重试失败（curl 下同一文件可成功）；`setup` 会如实以 `BROWSER_INSTALL_FAILED` 报错不假装成功，可重试 / 手动放入 `%LOCALAPPDATA%\ms-playwright\` / 设置 `PLAYWRIGHT_DOWNLOAD_HOST` 镜像。
+- **纯函数导出**：`scripts/signin.js` 末尾改为 `require.main === module` 守卫并 `module.exports`（`parseCli / isAuthExpiredMessage / parseProxyString / resolveProxyConfig`），`tests/unit.test.js` 覆盖文案识别与代理解析；`npm test` 依次运行 cli + unit 两套测试。
