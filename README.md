@@ -17,6 +17,7 @@
 - **多账户**：`--account 1`（默认）用 `.browser-profile/`，`--account N` 用 `.browser-profile-<N>/`，登录态物理隔离，互不影响。
 - **幂等**：今天已签到返回 `ALREADY_SIGNED` / `ALREADY_SIGNED_API`，重复运行无副作用，可安全配置多个补签时间点。
 - **自愈**：Playwright 浏览器内核缺失时（依赖升级导致 revision 漂移）自动补装并重试一次。
+- **免下载 300MB 内核**：优先探测并使用系统已安装的 Google Chrome（Playwright `channel: 'chrome'`），有 Chrome 时无需下载 Chromium；没有 Chrome 才下载内置 Chromium（`TDX_BROWSER=chrome|chromium` 可强制指定，默认 `auto`）。`setup` 检测到 Chrome 会直接跳过内核下载，`doctor` 报告 `browser` 字段标明实际用的哪个。
 - **可观测**：每个模式输出 `{ok, code, ...}`；日志按账户分文件（超过 5MB 自动轮转），失败现场自动截图（保留 14 天后清理）。
 - **状态查询与自检同样走直连兜底**：`check` / `doctor` 在 UI 弹窗不可用时改调 `Points.getAiDailyRewardStatus` 只读查询，不再必然失败；`doctor` 未登录或查询失败会返回非 0 退出码。
 - **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”；直连领取报错（含 25s 超时）会先复查最终 `isSent`，已领则算成功；UI 弹窗报错、内容不完整（缺按钮）或点击异常时，`signin`/`check` 会先直连复查/兜底再判失败；`doctor` 同样校验弹窗错误态与可识别按钮。
@@ -62,7 +63,7 @@
 ## 安装与部署（新机器）
 
 1. 安装 [Node.js](https://nodejs.org/) 20+（Playwright 1.63 要求 `node >= 20`）
-2. 双击 `scripts\install.bat`（等价 `node scripts/signin.js setup`：按 `package-lock.json` 执行 `npm ci` 安装锁定依赖 + 下载 Chromium，约 300MB）
+2. 双击 `scripts\install.bat`（等价 `node scripts/signin.js setup`：按 `package-lock.json` 执行 `npm ci` 安装锁定依赖；**检测到系统 Google Chrome 则直接使用、跳过内核下载**，否则下载 Chromium，约 300MB）
 3. 双击 `scripts\login.bat`，在弹出的浏览器窗口完成**手机号 + 短信验证码**登录；登录成功后脚本会自动用直连/UI 路径校验签到链路，校验通过才返回成功
 4. 双击 `scripts\check.bat` 确认可读取今日签到状态（UI 入口隐藏时自动改走直连只读查询）
 5. 双击 `scripts\signin-now.bat` 验证一次签到（幂等，已签会返回 ALREADY_SIGNED）
@@ -133,6 +134,21 @@ Linux / macOS cron：
 - **`signin.js` 注释只用 `//`**：部分 Node 构建只把首行 `#!/` 当 hashbang，`#` 注释会报 `SyntaxError`。改完跑 `node --check scripts/signin.js`。
 - **Playwright 锁定 `1.63.0`**：`setup` 使用 `npm ci` 严格按 `package-lock.json` 安装，不升级依赖也不改写 lock；改依赖后重跑 `node scripts/signin.js doctor` 确认内核可用；不要随意清理 `%LOCALAPPDATA%\ms-playwright`。
 - **Node 版本**：要求 Node 20+（`setup` 会检查主版本并在过低时报 `NODE_VERSION_TOO_OLD`）。
+
+## 浏览器选择：优先用系统 Chrome（免下载内核）
+
+Playwright 默认要求下载约 300MB 的 Chromium 内核；如果你机器上已经装了 **Google Chrome**，可以直接复用，省掉这一步（也避开 Playwright 下载器在部分网络 ~90% 被 CDN 断连的问题）。
+
+- 默认 `auto`：启动浏览器时先用 Playwright `channel: 'chrome'` 尝试系统 Chrome，成功即用；不可用（没装/启动失败）则自动回退 Playwright 内置 Chromium（缺失时按原逻辑补装内核）。
+- `setup` 检测到系统 Chrome 可用时**直接跳过** `playwright install chromium`。
+- 环境变量 `TDX_BROWSER` 可覆盖：`chrome` = 强制系统 Chrome（找不到直接报 `SYSTEM_CHROME_NOT_FOUND`）；`chromium` / `bundled` = 强制内置 Chromium；不设置或其它值 = `auto`。
+- `doctor` / `setup` 报告里的 `browser` 字段会显示实际使用的 `system-chrome (channel=chrome)` 或 `playwright-chromium (bundled)`。
+
+```powershell
+# 强制只用系统 Chrome，不下载内核
+$env:TDX_BROWSER = 'chrome'
+node scripts/signin.js setup
+```
 
 ## 网络与代理
 

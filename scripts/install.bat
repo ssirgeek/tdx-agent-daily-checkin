@@ -13,7 +13,7 @@ echo ============================================================
 echo.
 echo  本步骤会自动：
 echo    1. 安装 Node 依赖 (playwright)
-echo    2. 下载浏览器内核 (Chromium, 约 300MB)
+echo    2. 配置浏览器：已安装 Chrome 则直接复用，否则下载 Chromium 约 300MB
 echo    3. 创建运行目录
 echo.
 echo  首次安装需 5-10 分钟，请勿关闭窗口。

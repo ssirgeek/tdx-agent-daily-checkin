@@ -3,7 +3,7 @@
 const assert = require('assert');
 const path = require('path');
 const mod = require(path.join(__dirname, '..', 'scripts', 'signin.js'));
-const { isAuthExpiredMessage, parseProxyString, resolveProxyConfig } = mod;
+const { isAuthExpiredMessage, parseProxyString, resolveProxyConfig, browserPreference } = mod;
 
 let failed = 0;
 function check(name, fn) {
@@ -88,6 +88,26 @@ try {
     if (backup[k] === undefined) delete process.env[k];
     else process.env[k] = backup[k];
   }
+}
+
+// ---- browserPreference (TDX_BROWSER) ----
+const oldBrowser = process.env.TDX_BROWSER;
+try {
+  delete process.env.TDX_BROWSER;
+  check('TDX_BROWSER 未设置 -> auto', () => assert.strictEqual(browserPreference(), 'auto'));
+  process.env.TDX_BROWSER = 'chrome';
+  check('TDX_BROWSER=chrome -> chrome', () => assert.strictEqual(browserPreference(), 'chrome'));
+  process.env.TDX_BROWSER = ' Chrome ';
+  check('TDX_BROWSER 大小写/空格容错', () => assert.strictEqual(browserPreference(), 'chrome'));
+  process.env.TDX_BROWSER = 'chromium';
+  check('TDX_BROWSER=chromium -> chromium', () => assert.strictEqual(browserPreference(), 'chromium'));
+  process.env.TDX_BROWSER = 'bundled';
+  check('TDX_BROWSER=bundled -> chromium', () => assert.strictEqual(browserPreference(), 'chromium'));
+  process.env.TDX_BROWSER = 'whatever';
+  check('TDX_BROWSER 未知值 -> auto', () => assert.strictEqual(browserPreference(), 'auto'));
+} finally {
+  if (oldBrowser === undefined) delete process.env.TDX_BROWSER;
+  else process.env.TDX_BROWSER = oldBrowser;
 }
 
 console.log(failed === 0 ? '\nALL UNIT TESTS PASSED' : `\n${failed} FAILED`);

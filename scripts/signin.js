@@ -247,6 +247,29 @@ function resolveProxyConfig() {
   return null;
 }
 
+/** 浏览器选择：TDX_BROWSER=chrome（强制系统 Chrome）| chromium/bundled（强制内置 Chromium）| 默认 auto */
+let LAST_BROWSER = null;
+function browserPreference() {
+  const v = String(process.env.TDX_BROWSER || '').trim().toLowerCase();
+  if (v === 'chrome') return 'chrome';
+  if (v === 'chromium' || v === 'bundled') return 'chromium';
+  return 'auto';
+}
+
+/** 探测系统是否装有可用的 Google Chrome（Playwright channel: 'chrome'） */
+async function canLaunchSystemChrome() {
+  if (browserPreference() === 'chromium') return false;
+  let b = null;
+  try {
+    b = await getChromium().launch({ channel: 'chrome', headless: true });
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    if (b) await b.close().catch(() => {});
+  }
+}
+
 async function launchBrowser({ headless }) {
   ensureDirs();
   const launchOpts = {
@@ -262,24 +285,49 @@ async function launchBrowser({ headless }) {
     log('INFO', `使用代理：${proxy.server}${proxy.username ? '（带认证）' : ''}`);
   }
 
-  try {
-    return await getChromium().launchPersistentContext(PROFILE_DIR, launchOpts);
-  } catch (e) {
-    if (!isMissingBrowserError(e)) throw e;
-    if (process.env.TDX_NO_AUTO_INSTALL === '1') {
-      throw new Error('BROWSER_NOT_INSTALLED: 浏览器内核缺失，请运行 node node_modules/playwright/cli.js install chromium');
+  const chromium = getChromium();
+  const pref = browserPreference();
+
+  async function launchBundled() {
+    try {
+      return await chromium.launchPersistentContext(PROFILE_DIR, launchOpts);
+    } catch (e) {
+      if (!isMissingBrowserError(e)) throw e;
+      if (process.env.TDX_NO_AUTO_INSTALL === '1') {
+        throw new Error('BROWSER_NOT_INSTALLED: 浏览器内核缺失，请运行 node node_modules/playwright/cli.js install chromium');
+      }
+      const ins = installBrowserRuntime();
+      if (!ins.ok) {
+        throw new Error(
+          'BROWSER_NOT_INSTALLED: 自动安装浏览器内核失败（' +
+            (ins.reason || ins.error || 'exit ' + ins.status) +
+            '），请手动运行 node node_modules/playwright/cli.js install chromium'
+        );
+      }
+      log('INFO', '浏览器内核补装完成，重试启动');
+      return await chromium.launchPersistentContext(PROFILE_DIR, launchOpts);
     }
-    const ins = installBrowserRuntime();
-    if (!ins.ok) {
-      throw new Error(
-        'BROWSER_NOT_INSTALLED: 自动安装浏览器内核失败（' +
-          (ins.reason || ins.error || 'exit ' + ins.status) +
-          '），请手动运行 node node_modules/playwright/cli.js install chromium'
-      );
-    }
-    log('INFO', '浏览器内核补装完成，重试启动');
-    return await getChromium().launchPersistentContext(PROFILE_DIR, launchOpts);
   }
+
+  // 优先复用系统已安装的 Google Chrome（channel: 'chrome'），免去下载 ~300MB Chromium 内核
+  if (pref !== 'chromium') {
+    try {
+      const ctx = await chromium.launchPersistentContext(PROFILE_DIR, { ...launchOpts, channel: 'chrome' });
+      LAST_BROWSER = 'system-chrome (channel=chrome)';
+      log('INFO', '使用系统 Google Chrome（channel=chrome），无需 Chromium 内核');
+      return ctx;
+    } catch (e) {
+      const firstLine = String((e && e.message) || e).split(/\r?\n/)[0].slice(0, 200);
+      if (pref === 'chrome') {
+        throw new Error('SYSTEM_CHROME_NOT_FOUND: 已设置 TDX_BROWSER=chrome，但系统 Chrome 启动失败：' + firstLine);
+      }
+      log('INFO', `系统 Chrome 不可用（${firstLine}），回退 Playwright 内置 Chromium`);
+    }
+  }
+
+  const ctx = await launchBundled();
+  LAST_BROWSER = 'playwright-chromium (bundled)';
+  return ctx;
 }
 
 function firstPage(ctx) {
@@ -1074,18 +1122,29 @@ async function setup() {
     log('INFO', `playwright 已安装（${installedVer}，与锁定版本一致）`);
   }
 
-  log('INFO', '检查浏览器内核（首次需下载约 300MB，请耐心等待）...');
-  const pwCli = path.join(ROOT, 'node_modules', 'playwright', 'cli.js');
-  const inst = spawnSync(process.execPath, [pwCli, 'install', 'chromium'], { cwd: ROOT, stdio: 'inherit' });
-  if (inst.status !== 0) {
-    log('ERROR', '浏览器内核安装失败：' + (inst.error ? inst.error.message : 'exit ' + inst.status));
-    return { ok: false, code: 'BROWSER_INSTALL_FAILED', error: inst.error ? inst.error.message : ('exit ' + inst.status) };
+  let chromeReady = false;
+  if (browserPreference() !== 'chromium') {
+    log('INFO', '检测系统 Google Chrome（channel=chrome）...');
+    chromeReady = await canLaunchSystemChrome();
+    if (chromeReady) {
+      log('INFO', '检测到系统 Google Chrome：将直接使用系统 Chrome，跳过 Chromium 内核下载（免约 300MB）');
+    }
   }
-  log('INFO', '浏览器内核就绪');
+  if (!chromeReady) {
+    log('INFO', '检查浏览器内核（首次需下载约 300MB，请耐心等待）...');
+    const pwCli = path.join(ROOT, 'node_modules', 'playwright', 'cli.js');
+    const inst = spawnSync(process.execPath, [pwCli, 'install', 'chromium'], { cwd: ROOT, stdio: 'inherit' });
+    if (inst.status !== 0) {
+      log('ERROR', '浏览器内核安装失败：' + (inst.error ? inst.error.message : 'exit ' + inst.status));
+      return { ok: false, code: 'BROWSER_INSTALL_FAILED', error: inst.error ? inst.error.message : ('exit ' + inst.status) };
+    }
+    log('INFO', '浏览器内核就绪');
+  }
 
-  const report = { browserOk: false, error: null, pageTitle: null };
+  const report = { browserOk: false, error: null, pageTitle: null, browser: null };
   try {
     const ctx = await launchBrowser({ headless: true });
+    report.browser = LAST_BROWSER;
     const page = firstPage(ctx);
     await openApp(page);
     report.pageTitle = await page.title();
@@ -1177,6 +1236,7 @@ async function doctor() {
     }
     await ctx.close();
     report.browserOk = true;
+    report.browser = LAST_BROWSER;
     report.ok = !!(report.auth && report.auth.loggedIn && statusOk);
   } catch (e) {
     report.browserOk = false;
@@ -1263,4 +1323,4 @@ if (require.main === module) {
 }
 
 // 纯函数导出，供 tests/unit.test.js 做回归测试（require 本文件不会触发 main）
-module.exports = { parseCli, isAuthExpiredMessage, parseProxyString, resolveProxyConfig };
+module.exports = { parseCli, isAuthExpiredMessage, parseProxyString, resolveProxyConfig, browserPreference };

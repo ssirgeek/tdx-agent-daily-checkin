@@ -102,3 +102,11 @@ TQL 响应外层：`ErrorCode`（0 为成功，其余为错误码与 `ErrorInfo`
 - **代理支持**：Chromium 不读 `HTTP(S)_PROXY` 环境变量，必须经 Playwright `proxy` 选项传入。`resolveProxyConfig()` 依次读取 `TDX_PROXY → HTTPS_PROXY/https_proxy → HTTP_PROXY/http_proxy → ALL_PROXY/all_proxy`，`parseProxyString()` 支持 `http/https/socks5/socks4` 及 `user:pass@` 认证（URL 编码会解码），只把 `server` 与是否带认证写日志，`doctor` 报告 `proxy` 字段为 server。
 - **setup 下载器已知形态**：Playwright 下载器在部分网络于 ~90% 被 CDN 断开并重试失败（curl 下同一文件可成功）；`setup` 会如实以 `BROWSER_INSTALL_FAILED` 报错不假装成功，可重试 / 手动放入 `%LOCALAPPDATA%\ms-playwright\` / 设置 `PLAYWRIGHT_DOWNLOAD_HOST` 镜像。
 - **纯函数导出**：`scripts/signin.js` 末尾改为 `require.main === module` 守卫并 `module.exports`（`parseCli / isAuthExpiredMessage / parseProxyString / resolveProxyConfig`），`tests/unit.test.js` 覆盖文案识别与代理解析；`npm test` 依次运行 cli + unit 两套测试。
+
+## 2026-12-27 浏览器选择：优先系统 Chrome（免下载内核）
+
+- `launchBrowser()` 在 `auto` 模式下先以 `chromium.launchPersistentContext(PROFILE_DIR, { ...opts, channel: 'chrome' })` 启动**系统已安装的 Google Chrome**；成功则记 `LAST_BROWSER='system-chrome (channel=chrome)'`。
+- 系统 Chrome 不可用（未安装/启动失败）时记录原因并回退 `chromium.launchPersistentContext(PROFILE_DIR, opts)`（内置 Chromium，缺失时按原自愈逻辑补装）。
+- 环境变量 `TDX_BROWSER`：`chrome` 强制系统 Chrome（失败直接 `SYSTEM_CHROME_NOT_FOUND`）；`chromium`/`bundled` 强制内置；缺省/其它为 `auto`。
+- `setup`：`canLaunchSystemChrome()`（`chromium.launch({channel:'chrome', headless:true})` 探测）为真则跳过 `playwright install chromium`，免去约 300MB 下载；否则下载。
+- `doctor` / `setup` 报告新增 `browser` 字段标记实际使用的浏览器；`tests/unit.test.js` 新增 `browserPreference()` 用例（默认 auto、chrome、大小写空格、chromium/bundled、未知值）。
