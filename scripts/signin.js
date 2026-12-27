@@ -27,7 +27,7 @@
 //   例：node signin.js login  --account 2
 //       node signin.js signin --account 2
 //
-// 退出码：0 成功 / 1 失败 / 3 跳过（站点已关闭签到入口且直连接口兜底也失败）
+// 退出码：0 成功 / 1 失败（含未登录、未确认）/ 2 用法错误（未知命令/非法 --account）/ 3 跳过（入口隐藏且直连兜底失败）
 //   2026-12-04：站点源码保留注释「暂时关闭每日签到入口，保留功能实现便于恢复。」，
 //   .user-menu-sign-label 与 .sign-modal 已从 DOM 移除，全站无「签到」文案。
 //   2026-12-27：确认后端接口仍可用（手机端可领），新增 doDirectApiSignin() 直连兜底，
@@ -45,19 +45,33 @@ const ROOT = path.resolve(__dirname, '..');
 // ---------- 多账户支持 ----------
 // 账户 1（默认）沿用历史 profile 与日志，保证向后兼容；
 // 账户 N 使用 .browser-profile-<id> 与 logs/signin-<id>.log，两个账户的登录态物理隔离。
-function sanitizeAccount(v) {
-  const s = String(v == null ? '' : v).trim();
-  return /^[A-Za-z0-9_-]{1,16}$/.test(s) ? s : '1';
-}
+// 非法的 --account 值不再静默回退，由 main() 报错退出，避免签错账户。
 function parseAccountArg(argv) {
+  let raw;
+  let provided = false;
   for (let i = 2; i < argv.length; i++) {
     const a = String(argv[i]);
-    if (a === '--account' || a === '-a') { return sanitizeAccount(argv[i + 1]); }
-    if (a.startsWith('--account=')) { return sanitizeAccount(a.slice('--account='.length)); }
+    if (a === '--account' || a === '-a') {
+      raw = argv[i + 1];
+      provided = true;
+      i++;
+      continue;
+    }
+    if (a.startsWith('--account=')) {
+      raw = a.slice('--account='.length);
+      provided = true;
+    }
   }
-  return sanitizeAccount(process.env.TDX_ACCOUNT);
+  if (!provided && process.env.TDX_ACCOUNT !== undefined && String(process.env.TDX_ACCOUNT).trim() !== '') {
+    raw = process.env.TDX_ACCOUNT;
+    provided = true;
+  }
+  if (!provided) return { account: '1', error: null };
+  const s = String(raw == null ? '' : raw).trim();
+  if (/^[A-Za-z0-9_-]{1,16}$/.test(s)) return { account: s, error: null };
+  return { account: null, error: raw == null ? '(missing value)' : String(raw) };
 }
-/** 取第一个非选项参数作为 mode；--account 的值需跳过，避免被误认作 mode */
+/** 取第一个非选项参数作为 mode；--account 的值需跳过；未提供时返回 null（默认 signin） */
 function parseModeArg(argv) {
   for (let i = 2; i < argv.length; i++) {
     const a = String(argv[i]);
@@ -65,10 +79,12 @@ function parseModeArg(argv) {
     if (a.startsWith('-')) { continue; }
     return a.toLowerCase();
   }
-  return 'signin';
+  return null;
 }
 
-const ACCOUNT = parseAccountArg(process.argv);
+const ACCOUNT_PARSED = parseAccountArg(process.argv);
+const ACCOUNT_ERROR = ACCOUNT_PARSED.error;
+const ACCOUNT = ACCOUNT_PARSED.account || '1';
 const IS_ACCOUNT_1 = ACCOUNT === '1';
 const ACCOUNT_TAG = IS_ACCOUNT_1 ? '' : `[账户${ACCOUNT}] `;
 const PROFILE_DIR = path.join(ROOT, IS_ACCOUNT_1 ? '.browser-profile' : `.browser-profile-${ACCOUNT}`);
@@ -85,6 +101,34 @@ function ensureDirs() {
   for (const d of [LOG_DIR, SHOT_DIR]) {
     if (!fs.existsSync(d)) mkdirSync(d, { recursive: true });
   }
+}
+
+const SHOT_RETENTION_DAYS = 14;
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+/** 日志轮转（>5MB 改名为 .old）+ 失败截图过期清理（保留 14 天）：避免无限增长，也限制可能含账号信息的截图留存 */
+function maintainArtifacts() {
+  try {
+    for (const f of fs.readdirSync(LOG_DIR)) {
+      if (!/^signin(-[A-Za-z0-9_-]+)?\.log$/.test(f)) continue;
+      const p = path.join(LOG_DIR, f);
+      const st = fs.statSync(p);
+      if (st.isFile() && st.size > LOG_MAX_BYTES) {
+        const old = p + '.old';
+        if (fs.existsSync(old)) fs.unlinkSync(old);
+        fs.renameSync(p, old);
+      }
+    }
+  } catch (e) {}
+  try {
+    const cutoff = Date.now() - SHOT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    for (const f of fs.readdirSync(SHOT_DIR)) {
+      const p = path.join(SHOT_DIR, f);
+      try {
+        if (fs.statSync(p).isFile() && fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
+      } catch (e) {}
+    }
+  } catch (e) {}
 }
 
 function log(level, message, detail) {
@@ -192,6 +236,19 @@ async function readAuthState(page) {
   }, AUTH_KEY);
 }
 
+// 日志 / 返回值中只暴露登录态结论，不输出 tdxid（账号标识）或 token
+function publicAuth(auth) {
+  if (!auth || typeof auth !== 'object') return auth;
+  return { loggedIn: !!auth.loggedIn, hasToken: !!auth.hasToken, reason: auth.reason || null };
+}
+
+// 登录态过期 / 未登录类错误（TQL ErrorCode -5162 等）
+function isAuthExpiredMessage(msg) {
+  return /-5162|登录过期|登录失效|请重新登录|未登录|not\s*log(?:ged)?\s*in|unauthor|token.{0,16}(expired|invalid)/i.test(
+    String(msg || '')
+  );
+}
+
 async function openApp(page) {
   await page.goto(PAGE_URL, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT });
   await page.waitForSelector('#app > *', { timeout: 30000 }).catch(() => {});
@@ -232,9 +289,14 @@ async function isSigninEntryDisabled(page) {
  * 注意：模块 id 与导出别名会随构建变化，故全部按源码特征动态解析，不写死。
  */
 async function doDirectApiSignin(page) {
-  return page.evaluate(async () => {
+  const r = await page.evaluate(async () => {
     const TQL_SEND = 'Points.sendAiDailyReward';
     const TQL_STATUS = 'Points.getAiDailyRewardStatus';
+    const TQL_TIMEOUT_MS = 25000;
+    const callWithTimeout = (fn) => Promise.race([
+      Promise.resolve().then(fn),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('TQL_TIMEOUT')), TQL_TIMEOUT_MS)),
+    ]);
     const key = Object.keys(window).find((k) => /webpackChunk/.test(k));
     if (!key) return { ok: false, code: 'DIRECT_API_NO_WEBPACK' };
     let req = null;
@@ -272,9 +334,10 @@ async function doDirectApiSignin(page) {
 
     let before = null;
     try {
-      before = pickRow(await callTql(TQL_STATUS, [{}]));
+      before = pickRow(await callWithTimeout(() => callTql(TQL_STATUS, [{}])));
     } catch (e) {
-      return { ok: false, code: 'DIRECT_API_STATUS_FAILED', error: e.message };
+      const timeout = /TQL_TIMEOUT/.test(e.message);
+      return { ok: false, code: timeout ? 'DIRECT_API_TIMEOUT' : 'DIRECT_API_STATUS_FAILED', error: e.message };
     }
     if (before && String(before.isSent) === '1') {
       return { ok: true, code: 'ALREADY_SIGNED_API', before };
@@ -283,13 +346,13 @@ async function doDirectApiSignin(page) {
     let claimRow = null;
     let claimErr = null;
     try {
-      claimRow = pickRow(await callTql(TQL_SEND, [{}]));
+      claimRow = pickRow(await callWithTimeout(() => callTql(TQL_SEND, [{}])));
     } catch (e) {
       claimErr = e.message;
     }
 
     let after = null;
-    try { after = pickRow(await callTql(TQL_STATUS, [{}])); } catch (e) {}
+    try { after = pickRow(await callWithTimeout(() => callTql(TQL_STATUS, [{}]))); } catch (e) {}
 
     if (claimErr && /已领取|已签到/.test(claimErr)) {
       return { ok: true, code: 'ALREADY_SIGNED_API', before, after, claimErr };
@@ -298,6 +361,64 @@ async function doDirectApiSignin(page) {
     if (after && String(after.isSent) === '1') return { ok: true, code: 'SIGNED_API', claim: claimRow, before, after };
     return { ok: false, code: 'DIRECT_API_UNCONFIRMED', claim: claimRow, before, after };
   }).catch((e) => ({ ok: false, code: 'DIRECT_API_EVAL_ERROR', error: e.message }));
+
+  if (r && !r.ok && (r.code === 'DIRECT_API_STATUS_FAILED' || r.code === 'DIRECT_API_CLAIM_FAILED') && isAuthExpiredMessage(r.error || '')) {
+    return { ...r, authExpired: true, code: 'NOT_LOGGED_IN' };
+  }
+  return r;
+}
+
+/** 只读：走页面内直连接口查询今日签到状态（不领取），供 check / doctor 在 UI 入口不可用时使用 */
+async function readDirectStatus(page) {
+  const r = await page.evaluate(async () => {
+    const TQL_STATUS = 'Points.getAiDailyRewardStatus';
+    const TQL_TIMEOUT_MS = 25000;
+    const key = Object.keys(window).find((k) => /webpackChunk/.test(k));
+    if (!key) return { ok: false, code: 'DIRECT_API_NO_WEBPACK' };
+    let req = null;
+    try {
+      window[key].push([['__tdx_probe__'], {}, (x) => { req = x; }]);
+    } catch (e) {
+      return { ok: false, code: 'DIRECT_API_NO_REQUIRE', error: e.message };
+    }
+    if (!req) return { ok: false, code: 'DIRECT_API_NO_REQUIRE' };
+
+    const mods = req.m || {};
+    let callTql = null;
+    for (const id of Object.keys(mods)) {
+      let src = '';
+      try { src = String(mods[id]); } catch (e) { continue; }
+      if (src.indexOf('callTql:') < 0) continue;
+      try {
+        const m = req(id);
+        if (m && typeof m.callTql === 'function') { callTql = m.callTql; break; }
+      } catch (e) {}
+    }
+    if (!callTql) return { ok: false, code: 'DIRECT_API_CALLTQL_NOT_FOUND' };
+
+    try {
+      const res = await Promise.race([
+        Promise.resolve().then(() => callTql(TQL_STATUS, [{}])),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('TQL_TIMEOUT')), TQL_TIMEOUT_MS)),
+      ]);
+      if (!res) return { ok: false, code: 'DIRECT_API_STATUS_FAILED', error: 'EMPTY_RESPONSE' };
+      if (res.ErrorCode !== undefined && Number(res.ErrorCode) !== 0) {
+        return { ok: false, code: 'DIRECT_API_STATUS_FAILED', error: res.ErrorInfo || ('ErrorCode=' + res.ErrorCode) };
+      }
+      const rows = res.tables && res.tables[0];
+      const row = rows && rows[0] ? rows[0] : null;
+      if (!row) return { ok: false, code: 'DIRECT_API_STATUS_FAILED', error: 'EMPTY_ROW' };
+      return { ok: true, code: 'STATUS_DIRECT', data: row };
+    } catch (e) {
+      const timeout = /TQL_TIMEOUT/.test(e.message);
+      return { ok: false, code: timeout ? 'DIRECT_API_TIMEOUT' : 'DIRECT_API_STATUS_FAILED', error: e.message };
+    }
+  }).catch((e) => ({ ok: false, code: 'DIRECT_API_EVAL_ERROR', error: e.message }));
+
+  if (r && !r.ok && (r.code === 'DIRECT_API_STATUS_FAILED' || r.code === 'DIRECT_API_EVAL_ERROR') && isAuthExpiredMessage(r.error || '')) {
+    return { ...r, authExpired: true, code: 'NOT_LOGGED_IN' };
+  }
+  return r;
 }
 
 /**
@@ -390,24 +511,29 @@ async function readModalState(page) {
 /** 核心：执行签到（打开弹窗 -> 点领取 -> 读取结果） */
 async function doSignin(page) {
   const auth = await readAuthState(page);
-  log('INFO', '登录态检查', auth);
+  log('INFO', '登录态检查', publicAuth(auth));
   if (!auth.loggedIn) {
-    return { ok: false, code: 'NOT_LOGGED_IN', auth };
+    return { ok: false, code: 'NOT_LOGGED_IN', auth: publicAuth(auth) };
   }
 
   const opened = await openSigninModal(page);
   log('INFO', `签到弹窗打开结果：${JSON.stringify(opened)}`);
   if (!opened.ok) {
+    // 弹窗打不开（入口隐藏 / 页面改版 / 加载超时）→ 直接尝试原网页端隐藏的 TQL 实现
+    log('WARN', '签到弹窗不可用，改走直连接口兜底（Points.sendAiDailyReward）');
+    const direct = await doDirectApiSignin(page);
+    log(direct.ok ? 'INFO' : 'WARN', '直连接口结果', direct);
+    if (direct.ok) return { ...direct, via: 'direct-api' };
     const shot = await shoot(page, 'modal-not-found');
+    if (direct.code === 'NOT_LOGGED_IN') {
+      log('ERROR', '直连接口提示登录态已失效，请重新登录（login.bat）');
+      return { ok: false, code: 'NOT_LOGGED_IN', opened, shot, direct, auth: publicAuth(auth) };
+    }
     if (await isSigninEntryDisabled(page)) {
-      log('WARN', '站点已关闭 UI 签到入口，改走直连接口兜底（Points.sendAiDailyReward）');
-      const direct = await doDirectApiSignin(page);
-      log(direct.ok ? 'INFO' : 'WARN', '直连接口结果', direct);
-      if (direct.ok) return { ...direct, via: 'direct-api' };
       log('WARN', '站点已关闭「每日签到」入口，且直连接口兜底失败，本次判定为跳过');
       return { ok: false, skipped: true, code: 'SKIPPED_ENTRY_DISABLED', opened, shot, direct };
     }
-    return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND', opened, shot };
+    return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND', opened, shot, direct };
   }
 
   const before = await readModalState(page);
@@ -436,24 +562,34 @@ async function doSignin(page) {
 
   const after = await readModalState(page);
   log('INFO', '签到后弹窗状态', after);
-  const shot = await shoot(page, 'after-claim');
 
-  // 判定结果
-  const failed = /失败|错误|异常|请登录|未登录/.test(
-    [after.errorTitle, after.errorDesc, after.buttonText].filter(Boolean).join(' ')
-  );
+  // 判定结果（成功后不再截图，避免积累含账号信息的图片；仅失败现场留证）
+  const failText = [after.errorTitle, after.errorDesc, after.buttonText].filter(Boolean).join(' ');
+  const failed = /失败|错误|异常|请登录|未登录/.test(failText);
   if (failed) {
-    return { ok: false, code: 'CLAIM_FAILED', state: after, shot };
+    const shot = await shoot(page, 'claim-failed');
+    const code = isAuthExpiredMessage(failText) ? 'NOT_LOGGED_IN' : 'CLAIM_FAILED';
+    return { ok: false, code, state: after, shot };
   }
 
   const done = after.buttonDoneClass || after.buttonDisabled;
+  if (!done) {
+    const shot = await shoot(page, 'claim-unconfirmed');
+    return {
+      ok: false,
+      code: 'CLAIM_UNCONFIRMED',
+      rewardAmount: after.rewardAmount,
+      buttonText: after.buttonText,
+      state: after,
+      shot,
+    };
+  }
   return {
     ok: true,
-    code: done ? 'SIGNED' : 'CLAIM_UNCONFIRMED',
+    code: 'SIGNED',
     rewardAmount: after.rewardAmount,
     buttonText: after.buttonText,
     state: after,
-    shot,
   };
 }
 
@@ -461,25 +597,49 @@ async function doSignin(page) {
 async function doCheck(page) {
   await openApp(page);
   const auth = await readAuthState(page);
-  if (!auth.loggedIn) return { ok: false, code: 'NOT_LOGGED_IN', auth };
+  const safeAuth = publicAuth(auth);
+  if (!auth.loggedIn) return { ok: false, code: 'NOT_LOGGED_IN', auth: safeAuth };
 
   const opened = await openSigninModal(page);
-  if (!opened.ok) return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND', opened };
+  if (opened.ok) {
+    const state = await readModalState(page);
+    const menu = await readMenuSignState(page).catch(() => null);
+    const signed = state.buttonDoneClass || state.buttonDisabled;
+    return {
+      ok: true,
+      code: 'STATUS',
+      source: 'ui',
+      auth: safeAuth,
+      signedToday: !!signed,
+      rewardAmount: state.rewardAmount,
+      buttonText: state.buttonText,
+      errorTitle: state.errorTitle,
+      balance: menu ? menu.balance : null,
+      days: state.days,
+    };
+  }
 
-  const state = await readModalState(page);
-  const menu = await readMenuSignState(page).catch(() => null);
-  const signed = state.buttonDoneClass || state.buttonDisabled;
-  return {
-    ok: true,
-    code: 'STATUS',
-    auth,
-    signedToday: !!signed,
-    rewardAmount: state.rewardAmount,
-    buttonText: state.buttonText,
-    errorTitle: state.errorTitle,
-    balance: menu ? menu.balance : null,
-    days: state.days,
-  };
+  // 弹窗不可用（如官方隐藏网页入口）：走页面内直连接口只读查询状态
+  const direct = await readDirectStatus(page);
+  if (direct.ok) {
+    const d = direct.data || {};
+    return {
+      ok: true,
+      code: 'STATUS',
+      source: 'direct-api',
+      auth: safeAuth,
+      signedToday: String(d.isSent) === '1',
+      rewardDate: d.rewardDate || null,
+      sentTime: d.sentTime || null,
+      points: d.points,
+      balanceType: d.balanceType || null,
+      opened,
+    };
+  }
+  if (direct.code === 'NOT_LOGGED_IN') {
+    return { ok: false, code: 'NOT_LOGGED_IN', auth: safeAuth, opened, direct };
+  }
+  return { ok: false, code: 'SIGNIN_MODAL_NOT_FOUND', opened, direct };
 }
 
 /** 首次人工登录 */
@@ -503,9 +663,10 @@ async function interactiveLogin() {
     while (Date.now() < deadline) {
       await page.waitForTimeout(5000);
       const state = await readAuthState(page);
-      if (JSON.stringify(state) !== JSON.stringify(last)) {
-        log('INFO', '登录态变化', state);
-        last = state;
+      const safeState = publicAuth(state);
+      if (JSON.stringify(safeState) !== JSON.stringify(last)) {
+        log('INFO', '登录态变化', safeState);
+        last = safeState;
       }
       if (state.loggedIn) {
         done = true;
@@ -513,20 +674,24 @@ async function interactiveLogin() {
       }
     }
 
-    await shoot(page, 'login-final');
-
     if (!done) {
+      await shoot(page, 'login-timeout');
       log('ERROR', '登录超时或未检测到登录态');
       return { ok: false, code: 'LOGIN_TIMEOUT', last };
     }
 
-    // 登录后立即验证签到链路可用
+    // 登录后立即验证签到链路可用（check 支持 UI 与直连接口两种状态查询）
     log('INFO', '登录成功，开始验证签到链路...');
     const check = await doCheck(page);
     log('INFO', '签到链路验证', check);
 
+    if (!check.ok) {
+      log('ERROR', '登录态已保存，但签到链路验证失败（见上方错误码），本次登录不算成功');
+      return { ok: false, code: 'LOGIN_CHECK_FAILED', check };
+    }
+
     log('INFO', '登录态已持久化至', PROFILE_DIR);
-    return { ok: true, code: 'LOGGED_IN', tdxid: last.tdxid, check };
+    return { ok: true, code: 'LOGGED_IN', check };
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -537,43 +702,49 @@ async function interactiveLogin() {
  * 检测 node 版本、安装 playwright、下载浏览器内核、验证浏览器可用性
  */
 async function setup() {
-  const { execSync } = require('child_process');
+  const { execSync, spawnSync } = require('child_process');
   log('INFO', '=== 开始初始化 ===');
   log('INFO', `项目根目录：${ROOT}`);
   log('INFO', `Node 版本：${process.version}`);
 
-  if (parseInt(process.version.split('.')[0], 10) < 18) {
-    log('WARN', 'Node 版本低于 18，Playwright 可能无法运行，建议升级到 18+');
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 20) {
+    log('ERROR', `Node 版本过低（${process.version}），Playwright 1.63 需要 Node 20+，请升级 Node 后重试`);
+    return { ok: false, code: 'NODE_VERSION_TOO_OLD', version: process.version };
   }
 
-  let hasPw = true;
+  let installedVer = null;
   try {
-    require.resolve('playwright');
-  } catch (e) {
-    hasPw = false;
-  }
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'node_modules', 'playwright', 'package.json'), 'utf8'));
+    installedVer = pkg.version || null;
+  } catch (e) {}
+  let pinnedVer = null;
+  try {
+    pinnedVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).dependencies.playwright || null;
+  } catch (e) {}
 
-  if (!hasPw) {
-    log('INFO', '未检测到 playwright，正在安装（可能需要几分钟）...');
+  if (!installedVer || (pinnedVer && installedVer !== pinnedVer)) {
+    log('INFO', `未安装 playwright 或版本与 package.json 不一致（当前 ${installedVer || '无'}，锁定 ${pinnedVer || '未知'}），按 package-lock.json 执行 npm ci（可能需要几分钟）...`);
     try {
-      execSync('npm install playwright', { cwd: ROOT, stdio: 'inherit' });
-      log('INFO', 'playwright 安装完成');
+      // 用 npm ci 严格按 package-lock.json 安装，禁止改写 package.json / lock（避免依赖漂移导致浏览器内核 revision 不匹配）
+      execSync('npm ci', { cwd: ROOT, stdio: 'inherit' });
+      log('INFO', 'playwright 安装完成（按 lock 精确版本）');
     } catch (e) {
-      log('ERROR', 'playwright 安装失败：' + e.message);
+      log('ERROR', 'npm ci 失败：' + e.message);
       return { ok: false, code: 'NPM_INSTALL_FAILED', error: e.message };
     }
   } else {
-    log('INFO', 'playwright 已安装');
+    log('INFO', `playwright 已安装（${installedVer}，与锁定版本一致）`);
   }
 
   log('INFO', '检查浏览器内核（首次需下载约 300MB，请耐心等待）...');
-  try {
-    execSync('npx playwright install chromium', { cwd: ROOT, stdio: 'inherit' });
-    log('INFO', '浏览器内核就绪');
-  } catch (e) {
-    log('ERROR', '浏览器内核安装失败：' + e.message);
-    return { ok: false, code: 'BROWSER_INSTALL_FAILED', error: e.message };
+  const pwCli = path.join(ROOT, 'node_modules', 'playwright', 'cli.js');
+  const inst = spawnSync(process.execPath, [pwCli, 'install', 'chromium'], { cwd: ROOT, stdio: 'inherit' });
+  if (inst.status !== 0) {
+    log('ERROR', '浏览器内核安装失败：' + (inst.error ? inst.error.message : 'exit ' + inst.status));
+    return { ok: false, code: 'BROWSER_INSTALL_FAILED', error: inst.error ? inst.error.message : ('exit ' + inst.status) };
   }
+  log('INFO', '浏览器内核就绪');
 
   const report = { browserOk: false, error: null, pageTitle: null };
   try {
@@ -594,7 +765,7 @@ async function setup() {
   return { ok: report.browserOk, code: report.browserOk ? 'SETUP_OK' : 'SETUP_BROWSER_FAILED', ...report };
 }
 
-/** 环境自检 */
+/** 环境自检：依赖 / 浏览器 / 登录态 / 签到状态（UI 或直连接口） */
 async function doctor() {
   const report = {
     node: process.version,
@@ -603,17 +774,23 @@ async function doctor() {
     account: ACCOUNT,
     profileDir: PROFILE_DIR,
     profileExists: fs.existsSync(PROFILE_DIR),
+    ok: false,
   };
 
+  let installedVer = null;
   try {
-    require.resolve('playwright');
-    report.playwright = true;
-  } catch (e) {
+    installedVer = JSON.parse(
+      fs.readFileSync(path.join(ROOT, 'node_modules', 'playwright', 'package.json'), 'utf8')
+    ).version;
+  } catch (e) {}
+  if (!installedVer) {
     report.playwright = false;
     report.hint = '运行 node scripts/signin.js setup';
     log('ERROR', '=== 环境自检 ===', report);
     return report;
   }
+  report.playwright = true;
+  report.playwrightVersion = installedVer;
 
   try {
     const ctx = await launchBrowser({ headless: true });
@@ -621,27 +798,62 @@ async function doctor() {
     await openApp(page);
     report.pageTitle = await page.title();
     report.appMounted = (await page.locator('#app > *').count()) > 0;
-    report.auth = await readAuthState(page);
+    const auth = await readAuthState(page);
+    report.auth = publicAuth(auth);
     const opened = await openSigninModal(page);
     report.signinModal = opened;
+    let statusOk = false;
     if (opened.ok) {
-      report.modalState = await readModalState(page);
-      await shoot(page, 'doctor');
-    } else {
-      await shoot(page, 'doctor-no-modal');
+      report.statusSource = 'ui';
+      const st = await readModalState(page);
+      report.signedToday = !!(st.buttonDoneClass || st.buttonDisabled);
+      report.buttonText = st.buttonText;
+      statusOk = true;
+    } else if (auth.loggedIn) {
+      // 弹窗不可用（入口隐藏）时走直连接口只读查询
+      const direct = await readDirectStatus(page);
+      report.statusSource = 'direct-api';
+      if (direct.ok) {
+        const d = direct.data || {};
+        report.signedToday = String(d.isSent) === '1';
+        report.rewardDate = d.rewardDate || null;
+        statusOk = true;
+      } else {
+        report.directStatus = direct;
+        if (direct.code === 'NOT_LOGGED_IN') {
+          report.auth = { ...report.auth, loggedIn: false, reason: 'AUTH_EXPIRED' };
+        }
+        await shoot(page, 'doctor-failed');
+      }
     }
     await ctx.close();
     report.browserOk = true;
+    report.ok = !!(report.auth && report.auth.loggedIn && statusOk);
   } catch (e) {
     report.browserOk = false;
+    report.ok = false;
     report.error = e.message;
   }
   return report;
 }
 
+const VALID_MODES = ['setup', 'login', 'check', 'signin', 'doctor', 'selftest'];
+
 async function main() {
-  const mode = parseModeArg(process.argv);
+  const rawMode = parseModeArg(process.argv);
+  const mode = rawMode === null ? 'signin' : rawMode;
+
+  if (!VALID_MODES.includes(mode)) {
+    log('ERROR', `未知命令：${rawMode}；可用命令：setup | login | check | signin | doctor`);
+    process.exit(2);
+  }
+  if (ACCOUNT_ERROR !== null) {
+    log('ERROR', `无效的 --account 值：${ACCOUNT_ERROR}（只允许 1-16 位字母、数字、下划线、短横线）`);
+    process.exit(2);
+  }
+
   ensureDirs();
+  maintainArtifacts();
 
   if (mode === 'setup') {
     const r = await setup();
@@ -656,8 +868,8 @@ async function main() {
 
   if (mode === 'doctor' || mode === 'selftest') {
     const r = await doctor();
-    log('INFO', '=== 环境自检 ===', r);
-    process.exit(r.browserOk ? 0 : 1);
+    log(r.ok ? 'INFO' : 'ERROR', '=== 环境自检 ===', r);
+    process.exit(r.ok ? 0 : 1);
   }
 
   const ctx = await launchBrowser({ headless: true });

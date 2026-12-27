@@ -17,7 +17,10 @@
 - **多账户**：`--account 1`（默认）用 `.browser-profile/`，`--account N` 用 `.browser-profile-<N>/`，登录态物理隔离，互不影响。
 - **幂等**：今天已签到返回 `ALREADY_SIGNED` / `ALREADY_SIGNED_API`，重复运行无副作用，可安全配置多个补签时间点。
 - **自愈**：Playwright 浏览器内核缺失时（依赖升级导致 revision 漂移）自动补装并重试一次。
-- **可观测**：每个模式输出 `{ok, code, ...}`；日志按账户分文件，失败自动截图到 `logs/screenshots/`。
+- **可观测**：每个模式输出 `{ok, code, ...}`；日志按账户分文件（超过 5MB 自动轮转），失败现场自动截图（保留 14 天后清理）。
+- **状态查询与自检同样走直连兜底**：`check` / `doctor` 在 UI 弹窗不可用时改调 `Points.getAiDailyRewardStatus` 只读查询，不再必然失败；`doctor` 未登录或查询失败会返回非 0 退出码。
+- **失败不会被掩盖**：`CLAIM_UNCONFIRMED`、Token 过期（TQL `-5162` 等）均判为失败（退出码 1），提示重新登录而不是记为“跳过”。
+- **参数校验**：未知命令、非法 `--account` 值直接报错退出（退出码 2），绝不会默认去签到或静默切到账户 1。
 
 ## 工作原理
 
@@ -47,7 +50,8 @@
 │   ├── login2.bat            # 账户 2 首次 / 重新登录
 │   ├── check.bat             # 账户 1 查状态（只读）
 │   ├── check2.bat            # 账户 2 查状态（只读）
-│   └── signin-now.bat        # 立即签到一次（人工验证）
+│   ├── signin-now.bat        # 账户 1 立即签到一次（人工验证）
+│   └── signin-now2.bat       # 账户 2 立即签到一次（人工验证）
 └── docs/api-notes.md         # 接口 / 选择器 / 响应结构笔记
 ```
 
@@ -56,21 +60,21 @@
 ## 安装与部署（新机器）
 
 1. 安装 [Node.js](https://nodejs.org/) 20+（Playwright 1.63 要求 `node >= 20`）
-2. 双击 `scripts\install.bat`（等价 `node scripts/signin.js setup`：安装依赖 + 下载 Chromium，约 300MB）
-3. 双击 `scripts\login.bat`，在弹出的浏览器窗口完成**手机号 + 短信验证码**登录；脚本检测到登录成功后自动保存登录态
-4. 双击 `scripts\check.bat` 确认链路正常
-5. 双击 `scripts\signin-now.bat` 验证一次签到
+2. 双击 `scripts\install.bat`（等价 `node scripts/signin.js setup`：按 `package-lock.json` 执行 `npm ci` 安装锁定依赖 + 下载 Chromium，约 300MB）
+3. 双击 `scripts\login.bat`，在弹出的浏览器窗口完成**手机号 + 短信验证码**登录；登录成功后脚本会自动用直连/UI 路径校验签到链路，校验通过才返回成功
+4. 双击 `scripts\check.bat` 确认可读取今日签到状态（UI 入口隐藏时自动改走直连只读查询）
+5. 双击 `scripts\signin-now.bat` 验证一次签到（幂等，已签会返回 ALREADY_SIGNED）
 
 > `.browser-profile*/` 含登录 Token，**切勿提交或外传**；换机器需重新登录。
 
 ## 命令行用法
 
 ```bash
-node scripts/signin.js setup     # 初始化：装依赖 + 浏览器内核 + 建目录
-node scripts/signin.js login     # 人工登录（浏览器窗口最长保持 10 分钟）
-node scripts/signin.js check     # 只读：查询今日签到状态
+node scripts/signin.js setup     # 初始化：npm ci + 浏览器内核 + 建目录
+node scripts/signin.js login     # 人工登录 + 校验签到链路（浏览器窗口最长保持 10 分钟）
+node scripts/signin.js check     # 只读：查询今日签到状态（UI 弹窗不可用时自动直连查询）
 node scripts/signin.js signin    # 签到（定时任务调用这个）
-node scripts/signin.js doctor    # 环境自检：依赖/浏览器/登录态/弹窗
+node scripts/signin.js doctor    # 自检：依赖/浏览器/登录态/今日签到状态；未登录或查询失败退出码非 0
 ```
 
 多账户加 `--account <id>`（或环境变量 `TDX_ACCOUNT`）：
@@ -80,7 +84,7 @@ node scripts/signin.js login  --account 2
 node scripts/signin.js signin --account 2
 ```
 
-**退出码**：`0` 成功 / 今日已签；`1` 失败；`3` 跳过（入口隐藏且直连兜底也失败，非故障）。
+**退出码**：`0` 成功 / 今日已签；`1` 失败（含 `NOT_LOGGED_IN`、`CLAIM_UNCONFIRMED` 等）；`2` 命令或参数用法错误（未知命令、非法 `--account`，不会执行任何签到）；`3` 跳过（站点入口隐藏且直连兜底也失败，非故障）。
 
 ## 定时执行
 
@@ -101,31 +105,35 @@ Linux / macOS cron：
 
 ## 失败排查
 
-日志：`logs/signin.log`（账户 N 为 `logs/signin-<N>.log`），截图：`logs/screenshots/`。
+日志：`logs/signin.log`（账户 N 为 `logs/signin-<N>.log`），失败截图：`logs/screenshots/`。
 
 | 错误码 | 含义 | 处理 |
 |---|---|---|
-| `PLAYWRIGHT_NOT_INSTALLED` | 依赖未装 | `node scripts/signin.js setup` 或 `npm install` |
+| `PLAYWRIGHT_NOT_INSTALLED` | 依赖未装 | `node scripts/signin.js setup`（`npm ci`） |
 | `BROWSER_NOT_INSTALLED` | 浏览器内核缺失，自动补装也失败 | 手动 `node node_modules/playwright/cli.js install chromium` |
-| `NOT_LOGGED_IN` | 登录态失效（Token 过期） | 重新执行 `login.bat`（或 `login2.bat`） |
-| `SIGNIN_MODAL_NOT_FOUND` | 页面改版 / 加载超时 / 实为未登录 | 看截图；若右上角是「登录/注册」按 `NOT_LOGGED_IN` 处理 |
+| `NOT_LOGGED_IN` | 登录态缺失，或直连 TQL 返回登录过期（如 `-5162`） | 重新执行 `login.bat`（账户 N 用 `login<N>.bat`） |
+| `LOGIN_CHECK_FAILED` | 登录态已保存但签到链路校验失败 | 按附带 `check` 结果的错误码处理 |
+| `SIGNIN_MODAL_NOT_FOUND` | 弹窗不可用、直连兜底也失败，且页面并非入口隐藏状态 | 看失败截图与日志 |
 | `MODAL_ERROR_STATE` | 弹窗内报错 | 看截图与日志 `errorTitle` |
 | `CLAIM_BUTTON_NOT_FOUND` | 领取按钮改名 | 更新选择器（`.sign-btn--large`） |
-| `CLAIM_UNCONFIRMED` | 点击后状态未确认 | 多为已领取，观察次日日志 |
+| `CLAIM_UNCONFIRMED` | UI 点击后状态未确认（现在按失败退出） | 看截图确认是否已领；次日复查 |
 | `SKIPPED_ENTRY_DISABLED` | 入口被隐藏且直连兜底失败 | 退出码 3，记为跳过 |
-| `DIRECT_API_*` | 直连兜底失败（`NO_WEBPACK` / `CALLTQL_NOT_FOUND` / `STATUS_FAILED` / `CLAIM_FAILED` …） | 站点重新构建后模块特征变化，需更新 `doDirectApiSignin()` 的定位逻辑 |
+| `DIRECT_API_TIMEOUT` | 直连 TQL 调用 25s 超时 | 检查网络后重试 |
+| `DIRECT_API_*` | 直连兜底失败（`NO_WEBPACK` / `CALLTQL_NOT_FOUND` / `STATUS_FAILED` / `CLAIM_FAILED` …） | 站点重新构建后模块特征变化，需更新 `doDirectApiSignin()` / `readDirectStatus()` 的定位逻辑 |
 
 ## 环境注意事项
 
 - **`.bat` 必须 GBK + CRLF**：cmd.exe 按代码页 936 解码批处理。仓库中 `.bat` 按原始 GBK 字节保存（`.gitattributes` 设为 `-text`），`git clone` 与 GitHub “Download ZIP” 拿到的都是 GBK+CRLF；网页预览 `.bat` 中文乱码属正常。
 - **`signin.js` 注释只用 `//`**：部分 Node 构建只把首行 `#!/` 当 hashbang，`#` 注释会报 `SyntaxError`。改完跑 `node --check scripts/signin.js`。
-- **Playwright 锁定 `1.63.0`**：改依赖后重跑 `node scripts/signin.js doctor` 确认内核可用；不要随意清理 `%LOCALAPPDATA%\ms-playwright`。
+- **Playwright 锁定 `1.63.0`**：`setup` 使用 `npm ci` 严格按 `package-lock.json` 安装，不升级依赖也不改写 lock；改依赖后重跑 `node scripts/signin.js doctor` 确认内核可用；不要随意清理 `%LOCALAPPDATA%\ms-playwright`。
+- **Node 版本**：要求 Node 20+（`setup` 会检查主版本并在过低时报 `NODE_VERSION_TOO_OLD`）。
 
 ## 隐私与安全
 
 - 本仓库不含任何手机号、通达信账号（TDXID）、密码、Token、Cookie、登录态文件、运行日志或截图。
 - 登录态只存在本机 `.browser-profile*/`（Chromium 用户目录），已在 `.gitignore` 排除。
-- 脚本输出只含签到状态与积分字段，不打印 Token。
+- 日志与返回值只包含登录态布尔结论、签到状态与积分字段；**不输出 tdxid、Token 或 Cookie**（`readAuthState` 的账号标识已从日志/结果中剔除）。
+- **仅在失败现场截图**（成功签到不再截图）；截图可能包含页面上的账号信息，保留 **14 天**后由脚本自动清理；日志超过 **5MB** 自动轮转为 `.old`。
 
 ## 免责声明
 

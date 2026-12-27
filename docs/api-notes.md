@@ -51,3 +51,13 @@ TQL 响应外层：`ErrorCode`（0 为成功，其余为错误码与 `ErrorInfo`
 
 - 签到入口是否展示由官方开关控制；入口恢复后 UI 路径自动优先。
 - 如官方调整 TQL 方法名或 DOM，请对照最新前端资源更新脚本。
+
+## 错误映射与可靠性（脚本实现约定）
+
+- **直连触发**：`doSignin` 里只要签到弹窗打不开（`opened.ok === false`）就立即尝试直连兜底，不再依赖「页面是否出现签到二字」判断；`isSigninEntryDisabled` 仅用于失败后区分「官方隐藏入口（跳过，退出码 3）」与「页面异常（失败，退出码 1）」。
+- **只读状态**：`readDirectStatus()` 只调 `Points.getAiDailyRewardStatus`，供 `check` / `doctor` 在 UI 不可用时使用，不领取积分。
+- **超时**：页面内每次 `callTql` 调用加 25 秒超时（`Promise.race`），超时返回 `DIRECT_API_TIMEOUT`，避免 WebSocket 卡死拖垮 `page.evaluate`。
+- **登录过期识别**：TQL 错误信息匹配 `-5162`、`登录过期`、`请重新登录`、`未登录` 等时映射为 `NOT_LOGGED_IN`（退出码 1，提示重新登录），不再归类为“跳过”。
+- **严格退出码**：`0` 成功/已签；`1` 失败（含 `CLAIM_UNCONFIRMED`）；`2` 用法错误（未知命令/非法 `--account`）；`3` 跳过。
+- **日志不含账号标识**：`readAuthState` 的 `tdxid` 不进入日志与返回值（统一经 `publicAuth()` 脱敏）；token 本就不打印。
+- **留存策略**：仅失败现场截图；截图保留 14 天后自动清理；日志单文件超过 5MB 轮转为 `.old`。

@@ -17,9 +17,9 @@ set "RC=%ERRORLEVEL%"
 
 echo.
 if "%RC%"=="0" (
-  echo 状态查询完成，详见上方输出与 logs\signin.log
+  echo 状态查询完成，详见上方输出与 logs\signin-2.log
 ) else (
-  echo 查询失败。通常意味着登录态失效，请运行 login.bat 重新登录。
+  echo 查询失败。通常意味着登录态失效，请运行 login2.bat 重新登录。
 )
 echo.
 pause
